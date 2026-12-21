@@ -79,6 +79,32 @@ async def fetch_open_issues(owner: str, repo: str, token: str) -> list[dict]:
     return issues
 
 
+async def check_issue_activity(
+    owner: str, repo: str, token: str, etag: str | None
+) -> tuple[bool, str | None]:
+    """Cheap "did anything change?" check for a repository's issues and PRs.
+
+    Asks for the single most recently updated issue/PR. Any edit, comment, label,
+    assignment, close or new PR moves something to the top and changes the ETag.
+    A 304 Not Modified reply does not count against GitHub's rate limit, so this
+    can run every couple of seconds. Returns (changed, new_etag).
+    """
+    headers = _headers(token)
+    if etag:
+        headers["If-None-Match"] = etag
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.get(
+            f"{GITHUB_API}/repos/{owner}/{repo}/issues",
+            headers=headers,
+            params={"state": "all", "sort": "updated", "direction": "desc", "per_page": 1},
+        )
+    if resp.status_code == 304:
+        return False, etag
+    if resp.status_code != 200:
+        raise ValueError(f"Activity check failed ({resp.status_code})")
+    return True, resp.headers.get("etag") or etag
+
+
 LINKED_PRS_QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {

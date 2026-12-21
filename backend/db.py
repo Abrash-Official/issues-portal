@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -158,6 +159,36 @@ def init_db() -> None:
         if "linked_prs_json" not in issue_cols:
             conn.execute("ALTER TABLE issues ADD COLUMN linked_prs_json TEXT NOT NULL DEFAULT '[]'")
         conn.commit()
+    finally:
+        conn.close()
+
+
+def data_fingerprint() -> str:
+    """A short hash of everything the dashboard shows.
+
+    The frontend polls this every couple of seconds and only reloads data when
+    it changes. Columns that change on every sync without meaning anything
+    (updated_at, last_synced_at) are left out on purpose.
+    """
+    h = hashlib.sha1()
+    conn = get_conn()
+    try:
+        for sql in (
+            "SELECT id, repo_id, issue_number, title, gh_state, workflow_status, gh_updated_at, "
+            "comments_count, assignees_json, labels_json, linked_prs_json, pr_url, ai_question "
+            "FROM issues ORDER BY id",
+            "SELECT id, status, priority, position FROM job_queue "
+            "WHERE status IN ('WAITING', 'ACTIVE', 'PAUSED') ORDER BY id",
+            "SELECT id, display_name, clone_status, clone_error, last_commit_sha, enabled, "
+            "default_branch, allow_branch_commit, allow_branch_push, allow_auto_pr, "
+            "auto_trigger_assigned, github_username FROM repos ORDER BY id",
+            "SELECT key, value FROM settings WHERE key IN ('queue_paused', 'github_username') ORDER BY key",
+        ):
+            for row in conn.execute(sql):
+                h.update(repr(tuple(row)).encode())
+                h.update(b"\n")
+            h.update(b"|")
+        return h.hexdigest()[:16]
     finally:
         conn.close()
 

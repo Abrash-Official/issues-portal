@@ -1,6 +1,7 @@
 import asyncio
 import re
 import shutil
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 import os
@@ -25,69 +26,136 @@ _load_env()
 
 BASE_DIR = Path(__file__).resolve().parent
 REPOS_DIR = BASE_DIR / "repos"
-POLL_INTERVAL_SECONDS = 120
+
+# Live sync timings (seconds).
+# Every LIVE_CHECK_SECONDS each repo gets one cheap "anything changed?" request to
+# GitHub (a 304 reply is free under GitHub's rate limit). Issues and linked PRs are
+# re-synced right away when something changed, and at least every
+# ISSUE_REFRESH_SECONDS anyway (PR links and debounce timers need this). The heavier
+# git fetch + commit indexing runs every FULL_SYNC_SECONDS.
+LIVE_CHECK_SECONDS = 2
+ISSUE_REFRESH_SECONDS = 30
+FULL_SYNC_SECONDS = 120
+
+_repo_locks: dict[int, asyncio.Lock] = {}
+_activity_etags: dict[int, str | None] = {}
+_last_issue_sync: dict[int, float] = {}
+_last_full_sync: dict[int, float] = {}
 
 
-async def sync_single_repo(repo_id: int) -> dict:
+def _lock(repo_id: int) -> asyncio.Lock:
+    """One sync at a time per repo, so the poller and the Sync button never collide."""
+    if repo_id not in _repo_locks:
+        _repo_locks[repo_id] = asyncio.Lock()
+    return _repo_locks[repo_id]
+
+
+def _repo_and_token(repo_id: int) -> tuple[dict, str]:
     repo = db.get_repo(repo_id, include_secret=True)
     if not repo:
         raise ValueError("Repo not found")
     token = db.get_repo_token(repo)
     if not token:
         raise ValueError("No GitHub token configured")
+    return repo, token
 
-    local_path = Path(repo["local_path"])
+
+async def _sync_issues_unlocked(repo: dict, token: str) -> dict:
+    gh_issues = await gh.fetch_open_issues(repo["github_owner"], repo["github_repo"], token)
+    linked_prs = await gh.fetch_linked_prs(repo["github_owner"], repo["github_repo"], token)
+    stats = db.sync_repo_issues(repo, gh_issues, linked_prs)
+    _last_issue_sync[repo["id"]] = time.monotonic()
+    return stats
+
+
+async def sync_issues(repo_id: int) -> dict:
+    """Issues + linked PRs only (no git). Used by the live poller."""
+    async with _lock(repo_id):
+        repo, token = _repo_and_token(repo_id)
+        return await _sync_issues_unlocked(repo, token)
+
+
+async def sync_single_repo(repo_id: int) -> dict:
+    """Full sync: git fetch, commit indexing, issues and linked PRs."""
+    async with _lock(repo_id):
+        repo, token = _repo_and_token(repo_id)
+        local_path = Path(repo["local_path"])
+        try:
+            await gh.clone_or_fetch_repo(
+                repo["github_owner"],
+                repo["github_repo"],
+                local_path,
+                repo["default_branch"],
+                token,
+            )
+            latest_sha, new_commits = await gh.extract_new_commits(
+                local_path, repo["default_branch"], repo.get("last_commit_sha")
+            )
+            indexed = db.index_commits_fts(repo_id, new_commits)
+            stats = await _sync_issues_unlocked(repo, token)
+            db.update_repo(
+                repo_id,
+                {
+                    "clone_status": "READY",
+                    "clone_error": None,
+                    "last_commit_sha": latest_sha,
+                },
+            )
+            _last_full_sync[repo_id] = time.monotonic()
+            stats["commits_indexed"] = indexed
+            return stats
+        except Exception as exc:
+            db.update_repo(repo_id, {"clone_status": "ERROR", "clone_error": str(exc)[:400]})
+            raise
+
+
+_background_tasks: set[asyncio.Task] = set()
+
+
+async def _quiet(coro) -> None:
     try:
-        await gh.clone_or_fetch_repo(
-            repo["github_owner"],
-            repo["github_repo"],
-            local_path,
-            repo["default_branch"],
-            token,
-        )
-        latest_sha, new_commits = await gh.extract_new_commits(
-            local_path, repo["default_branch"], repo.get("last_commit_sha")
-        )
-        indexed = db.index_commits_fts(repo_id, new_commits)
-        gh_issues = await gh.fetch_open_issues(
-            repo["github_owner"], repo["github_repo"], token
-        )
-        linked_prs = await gh.fetch_linked_prs(
-            repo["github_owner"], repo["github_repo"], token
-        )
-        stats = db.sync_repo_issues(repo, gh_issues, linked_prs)
-        db.update_repo(
-            repo_id,
-            {
-                "clone_status": "READY",
-                "clone_error": None,
-                "last_commit_sha": latest_sha,
-            },
-        )
-        stats["commits_indexed"] = indexed
-        return stats
-    except Exception as exc:
-        db.update_repo(repo_id, {"clone_status": "ERROR", "clone_error": str(exc)[:400]})
-        raise
+        await coro
+    except Exception:
+        pass  # failures are recorded on the repo (clone_status / clone_error)
 
 
-async def background_poller() -> None:
+async def _live_tick(r: dict) -> None:
+    repo_id = r["id"]
+    if _lock(repo_id).locked():
+        return  # a sync for this repo is already running
+    now = time.monotonic()
+    if now - _last_full_sync.get(repo_id, 0) >= FULL_SYNC_SECONDS:
+        _last_full_sync[repo_id] = now  # don't retry a failing full sync every 2 s
+        # git fetch can take a while: run it in the background so other repos stay live.
+        task = asyncio.create_task(_quiet(sync_single_repo(repo_id)))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+        return
+    repo, token = _repo_and_token(repo_id)
+    changed, etag = await gh.check_issue_activity(
+        repo["github_owner"], repo["github_repo"], token, _activity_etags.get(repo_id)
+    )
+    _activity_etags[repo_id] = etag
+    if changed or now - _last_issue_sync.get(repo_id, 0) >= ISSUE_REFRESH_SECONDS:
+        await sync_issues(repo_id)
+
+
+async def live_poller() -> None:
     while True:
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
-        for r in db.list_repos():
-            if not r.get("enabled") or r.get("clone_status") == "CLONING":
-                continue
-            try:
-                await sync_single_repo(r["id"])
-            except Exception:
-                pass
+        repos = [
+            r for r in db.list_repos()
+            if r.get("enabled") and r.get("clone_status") != "CLONING"
+        ]
+        # return_exceptions: one repo failing (network, token) must not stop the others.
+        await asyncio.gather(*(_live_tick(r) for r in repos), return_exceptions=True)
+        await asyncio.sleep(LIVE_CHECK_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
     REPOS_DIR.mkdir(parents=True, exist_ok=True)
-    task = asyncio.create_task(background_poller())
+    task = asyncio.create_task(live_poller())
     try:
         yield
     finally:
@@ -159,6 +227,12 @@ async def check_api_secret(request: Request, call_next):
 @app.get("/")
 async def health():
     return {"ok": True, "service": "issue-bot"}
+
+
+@app.get("/api/changes")
+async def api_changes():
+    """Tiny endpoint the dashboard polls; it reloads data only when this changes."""
+    return {"version": db.data_fingerprint()}
 
 
 @app.get("/api/github/status")

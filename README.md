@@ -43,7 +43,7 @@
   - Allow automatic pull request creation.
   - Use a per-repo token override, for example a read-only token for office repositories.
 - **Commit history indexing.** New commits on the default branch are indexed into an SQLite FTS5 table, which gives the agent searchable project history (for spotting duplicates or issues that are already fixed).
-- **Background polling** re-syncs every enabled repository every 2 minutes.
+- **Live updates:** changes made on GitHub (new issues, edits, comments, labels, assignees, closes, linked PRs) show up on the dashboard within a few seconds, without pressing Sync. A **Live** indicator in the header shows the connection state. See [Live sync](#live-sync).
 - **Responsive UI** with light and dark themes. It works on phones, tablets and desktops.
 
 ## Architecture
@@ -126,6 +126,17 @@ Sync rules (`db.sync_repo_issues`):
 
 The queue is ordered by `ACTIVE` first, then priority (1 before 2), then manual position, then creation time.
 
+## Live sync
+
+```
+GitHub ──(every 2 s: 1 conditional request per repo)──▶ backend ──(every 2 s: GET /api/changes)──▶ page
+```
+
+1. **Backend → GitHub.** Every 2 seconds the backend asks GitHub for the single most recently updated issue or PR of each repo, sending the previous `ETag`. If nothing changed, GitHub answers `304 Not Modified`, which [does not count against the rate limit](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests-if-appropriate). When something did change, the issues and linked PRs are re-synced immediately. They are also re-synced every 30 seconds regardless, which catches PR links and debounce timers. `git fetch` runs every 2 minutes in the background, and only one sync runs per repo at a time.
+2. **Page → backend.** While the tab is visible, the page calls `GET /api/changes` every 2 seconds. It returns a short hash of everything the dashboard shows, and the page reloads its data only when that hash changes, keeping your filters, search and scroll position. Polling pauses while the tab is hidden and backs off (up to 30 s) if the server is unreachable.
+
+**Cost note:** every page poll goes through the Netlify proxy function. One tab kept open and visible for 8 hours makes about 14,400 requests a day. On Netlify's Free plan that uses a noticeable share of the monthly credits, so raise `LIVE_POLL_MS` (for example to `5000`) if you run low.
+
 ## Getting started (local)
 
 ### Prerequisites
@@ -173,7 +184,13 @@ Then open the URL that Netlify CLI prints, usually `http://localhost:8888`.
 
 Constants in `backend/main.py`:
 
-- `POLL_INTERVAL_SECONDS = 120`: how often all repositories are re-synced.
+- `LIVE_CHECK_SECONDS = 2`: how often each repo is asked "did anything change?".
+- `ISSUE_REFRESH_SECONDS = 30`: maximum time between issue and linked-PR syncs, even when nothing seemed to change.
+- `FULL_SYNC_SECONDS = 120`: how often `git fetch` and commit indexing run.
+
+In `frontend/index.html`:
+
+- `LIVE_POLL_MS = 2000`: how often the page asks the backend whether data changed.
 - `REPOS_DIR = backend/repos`: where repositories are cloned.
 
 ### Frontend / Netlify (`frontend/.env` or Netlify environment variables)
@@ -221,6 +238,7 @@ All routes are prefixed with `/api` and require `x-api-key` when `API_SECRET` is
 
 | Method   | Path                                   | Description                                              |
 | -------- | -------------------------------------- | -------------------------------------------------------- |
+| `GET`    | `/changes`                             | `{ version }`: a hash that changes whenever dashboard data changes |
 | `GET`    | `/github/status`                       | Connection status, username, avatar                      |
 | `POST`   | `/github/connect`                      | `{ token }`: verify and store the default PAT            |
 | `GET`    | `/github/repos`                        | Repositories the PAT can access                          |
@@ -258,7 +276,7 @@ SQLite (`backend/bot.db`, WAL mode):
 
 ## Roadmap
 
-- **Phase 2, AI worker:** take `WAITING` jobs from the queue (re-checking for a linked PR just before it starts, so a PR opened in the last poll interval is also respected), run the coding agent on an issue branch inside the cloned repo, enforce the per-repo Git permissions, and write results back (`ai_summary`, `changed_files`, `pr_url`, `NEEDS_INPUT` questions).
+- **Phase 2, AI worker:** take `WAITING` jobs from the queue (re-checking for a linked PR just before it starts, so a PR opened since the last sync is also respected), run the coding agent on an issue branch inside the cloned repo, enforce the per-repo Git permissions, and write results back (`ai_summary`, `changed_files`, `pr_url`, `NEEDS_INPUT` questions).
 - A `requirements.txt` for the backend.
 - Encryption at rest for stored tokens.
 
