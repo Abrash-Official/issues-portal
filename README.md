@@ -1,1 +1,259 @@
-# issues-portal
+<p align="center">
+  <img src="frontend/favicon.svg" width="72" alt="Issue Portal logo" />
+</p>
+
+<h1 align="center">Issue Automation Portal</h1>
+
+<p align="center">
+  A self-hosted dashboard that watches your GitHub repositories, picks up issues assigned to you,
+  and lines them up in a queue for an AI coding agent to fix, with strict, per-repo Git guardrails.
+</p>
+
+---
+
+## Table of contents
+
+- [What it does](#what-it-does)
+- [Architecture](#architecture)
+- [Project structure](#project-structure)
+- [How issues flow through the system](#how-issues-flow-through-the-system)
+- [Getting started (local)](#getting-started-local)
+- [Configuration](#configuration)
+- [Deployment](#deployment)
+- [API reference](#api-reference)
+- [Database schema](#database-schema)
+- [Security notes](#security-notes)
+- [Roadmap](#roadmap)
+
+---
+
+## What it does
+
+- **Connect GitHub** with a Personal Access Token (fine-grained PAT recommended). The token is verified against the GitHub API, and your login, name and avatar are stored.
+- **Add repositories** by picking one from your GitHub account or pasting a link (`https://github.com/owner/repo`, `owner/repo`, or `git@github.com:owner/repo.git`). The backend clones the repo locally and syncs its open issues.
+- **Browse issues** in a GitHub-style list: filter by *All open*, *Assigned to me*, *Queued / active* or *Paused / cancelled*, search by `#number`, title or assignee, and filter by label.
+- **Inspect an issue** in a side drawer showing its description, labels and live GitHub comments.
+- **Auto-queue assigned issues.** When an issue is assigned to your username, it waits through a configurable *debounce* (default 150 s, so accidental assignments can be undone), then enters the queue automatically. Issues carrying a *skip label* (`no-claude`, `already fixed`, `needs-human` by default) are ignored.
+- **Manage the live AI queue:** pause or resume the whole queue, reorder jobs, bump a job to priority 1, or remove it.
+- **Per-repo Git restrictions** decide what the AI agent may do:
+  - Commits to `master` / `main` are always blocked.
+  - Allow local `add` and `commit` on issue branches.
+  - Allow `git push` of issue branches.
+  - Allow automatic pull request creation.
+  - Use a per-repo token override, for example a read-only token for office repositories.
+- **Commit history indexing.** New commits on the default branch are indexed into an SQLite FTS5 table, which gives the agent searchable project history (for spotting duplicates or issues that are already fixed).
+- **Background polling** re-syncs every enabled repository every 2 minutes.
+- **Responsive UI** with light and dark themes. It works on phones, tablets and desktops.
+
+## Architecture
+
+```
+┌──────────────────────────┐      /api/*       ┌─────────────────────────────┐
+│  Browser                 │ ────────────────▶ │  Netlify                    │
+│  frontend/index.html     │                   │  static site + Function     │
+│  (Tailwind + Lucide)     │ ◀──────────────── │  netlify/functions/proxy    │
+└──────────────────────────┘                   └──────────────┬──────────────┘
+                                                              │ adds x-api-key
+                                                              ▼
+                                               ┌─────────────────────────────┐
+                                               │  VPS: FastAPI (uvicorn)     │
+                                               │  backend/main.py   :8085    │
+                                               │  ├─ db.py  (SQLite + FTS5)  │
+                                               │  └─ github_service.py       │
+                                               │       (GitHub REST + git)   │
+                                               └──────────────┬──────────────┘
+                                                              │
+                                                              ▼
+                                                    GitHub API / git clone
+```
+
+- **Frontend:** a single static `index.html` with no build step. It uses the Tailwind CSS Play CDN, [Lucide](https://lucide.dev) icons and the Inter font.
+- **Proxy:** a Netlify Function forwards `/api/*` calls to the VPS and injects the shared `API_SECRET`, so the secret never reaches the browser.
+- **Backend:** FastAPI with an async background poller, SQLite in WAL mode, and `httpx` for GitHub API calls. Repositories are cloned under `backend/repos/<slug>`.
+
+## Project structure
+
+```
+issues-portal/
+├── .github/workflows/
+│   └── deploy-backend.yml     # SSH into the VPS and run update.sh when backend/ changes
+├── backend/
+│   ├── main.py                # FastAPI app, routes, API-key middleware, background poller
+│   ├── db.py                  # SQLite schema, queue logic, issue sync and debounce rules
+│   ├── github_service.py      # GitHub REST calls, clone/fetch, commit extraction
+│   └── .env.example
+├── frontend/
+│   ├── index.html             # Entire UI (Tailwind CDN + Lucide icons)
+│   ├── favicon.svg            # App icon (Lucide "bot", ISC license)
+│   ├── netlify.toml           # Publish settings, /api/* redirect, build-skip rule
+│   ├── netlify/functions/
+│   │   └── proxy.mjs          # Forwards /api/* to the VPS with x-api-key
+│   └── .env.example
+├── update.sh                  # VPS: git pull, restart uvicorn in tmux if backend changed
+└── README.md
+```
+
+## How issues flow through the system
+
+Every synced issue has a `workflow_status`:
+
+| Status             | Meaning                                                                        |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `OPEN`             | Synced from GitHub; nothing happening yet.                                     |
+| `PENDING_DEBOUNCE` | Assigned to you; waiting out the debounce window before it is queued.          |
+| `QUEUED`           | Waiting in the job queue.                                                      |
+| `RUNNING`          | Being worked on by the AI worker.                                              |
+| `NEEDS_INPUT`      | The agent asked a question and needs a human.                                  |
+| `READY_FOR_REVIEW` | A fix is ready on an issue branch.                                             |
+| `PR_OPENED`        | A pull request was created.                                                    |
+| `PAUSED`           | Manually paused; its queue job is held.                                        |
+| `CANCELLED`        | Manually cancelled; its queue job is dropped.                                  |
+
+Sync rules (`db.sync_repo_issues`):
+
+1. A new or `OPEN` issue that is assigned to you, has no skip label, and has auto-trigger on moves to `PENDING_DEBOUNCE`. With a debounce of `0` it goes straight to `QUEUED`.
+2. Once the debounce has elapsed and the issue is still eligible, it is enqueued with priority 2.
+3. If you are unassigned during the debounce, the issue returns to `OPEN`. If you are unassigned while it is auto-queued, the queue job is cancelled.
+4. Issues that disappear from GitHub's open list are marked `closed`, and their waiting jobs are cancelled.
+
+The queue is ordered by `ACTIVE` first, then priority (1 before 2), then manual position, then creation time.
+
+## Getting started (local)
+
+### Prerequisites
+
+- Python **3.10+** (the code uses `X | None` type syntax)
+- `git` on your `PATH`
+- SQLite with **FTS5** (included in standard CPython builds)
+- Optional: [Netlify CLI](https://docs.netlify.com/cli/get-started/) to run the proxy locally
+
+### 1. Backend
+
+```bash
+cd backend
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install fastapi "uvicorn[standard]" httpx pydantic
+
+cp .env.example .env               # set API_SECRET (or leave it empty to disable auth locally)
+uvicorn main:app --host 0.0.0.0 --port 8085 --reload
+```
+
+On startup the backend creates `bot.db` and the `repos/` folder. A health check is served at `GET /`.
+
+### 2. Frontend
+
+The frontend calls relative `/api/...` URLs, so it must be served next to the proxy:
+
+```bash
+cd frontend
+cp .env.example .env               # BACKEND_URL=http://localhost:8085, API_SECRET=<same as backend>
+netlify dev
+```
+
+Then open the URL that Netlify CLI prints, usually `http://localhost:8888`.
+
+> **Note:** `index.html` loads `https://admin-portal-u.netlify.app/guard.js`, an external access guard for the hosted deployment. Remove that `<script>` tag if you fork this project.
+
+## Configuration
+
+### Backend (`backend/.env`)
+
+| Variable     | Description                                                                                  |
+| ------------ | -------------------------------------------------------------------------------------------- |
+| `API_SECRET` | Shared secret. When set, every `/api/*` request must send a matching `x-api-key` header.     |
+
+Constants in `backend/main.py`:
+
+- `POLL_INTERVAL_SECONDS = 120`: how often all repositories are re-synced.
+- `REPOS_DIR = backend/repos`: where repositories are cloned.
+
+### Frontend / Netlify (`frontend/.env` or Netlify environment variables)
+
+| Variable      | Description                                           |
+| ------------- | ----------------------------------------------------- |
+| `BACKEND_URL` | Base URL of the FastAPI server, e.g. `http://1.2.3.4:8085` |
+| `API_SECRET`  | Must match the backend's `API_SECRET`.                |
+
+### Per-repository settings (set in the UI)
+
+Display name, default branch, Git author name and email, assignee username, debounce seconds, skip labels, token override, and the commit, push, PR and auto-trigger permissions.
+
+## Deployment
+
+### Backend on a VPS
+
+The production backend lives at `/srv/issue-bot` and runs inside a `tmux` session named `issue-bot`:
+
+```bash
+cd /srv/issue-bot/backend
+tmux new -d -s issue-bot 'uvicorn main:app --host 0.0.0.0 --port 8085'
+```
+
+**Auto-deploy:** `.github/workflows/deploy-backend.yml` runs on pushes to `main` that touch `backend/**` or `update.sh`. It connects over SSH and runs `update.sh`, which pulls the latest code and restarts uvicorn only if files under `backend/` changed.
+
+Required GitHub Actions secrets:
+
+| Secret        | Value                                   |
+| ------------- | --------------------------------------- |
+| `VPS_HOST`    | VPS IP address or hostname              |
+| `VPS_USER`    | SSH user                                |
+| `VPS_SSH_KEY` | Private key authorized on the VPS       |
+
+### Frontend on Netlify
+
+1. Create a Netlify site from this repository with **Base directory** set to `frontend`.
+2. Leave the build command empty; the publish directory is `.` (taken from `netlify.toml`).
+3. Add the `BACKEND_URL` and `API_SECRET` environment variables.
+4. `netlify.toml` rewrites `/api/*` to the proxy function. Its `ignore` rule skips builds when nothing in `frontend/` changed.
+
+## API reference
+
+All routes are prefixed with `/api` and require `x-api-key` when `API_SECRET` is set.
+
+| Method   | Path                                   | Description                                              |
+| -------- | -------------------------------------- | -------------------------------------------------------- |
+| `GET`    | `/github/status`                       | Connection status, username, avatar                      |
+| `POST`   | `/github/connect`                      | `{ token }`: verify and store the default PAT            |
+| `GET`    | `/github/repos`                        | Repositories the PAT can access                          |
+| `GET`    | `/repos`                               | Connected repos with open, assigned and queued counts    |
+| `POST`   | `/repos`                               | Add a repo, then clone and sync it in the background     |
+| `PATCH`  | `/repos/{id}`                          | Update settings and permissions                          |
+| `POST`   | `/repos/{id}/sync`                     | Fetch, index commits and sync issues now                 |
+| `DELETE` | `/repos/{id}?delete_files=true`        | Remove a repo (optionally delete the clone)              |
+| `GET`    | `/repos/{id}/issues?include_closed=`   | Issues for a repo                                        |
+| `GET`    | `/issues/{id}`                         | Issue detail plus live GitHub comments                   |
+| `POST`   | `/issues/{id}/{action}`                | `action` is one of `queue`, `pause`, `cancel`, `resume`  |
+| `GET`    | `/queue`                               | `{ paused, active, waiting[] }`                          |
+| `POST`   | `/queue/toggle-pause`                  | Pause or resume the whole queue                          |
+| `POST`   | `/queue/reorder`                       | `{ ordered_ids: [] }`                                    |
+| `POST`   | `/queue/{id}/priority`                 | `{ priority: 1 }`                                        |
+| `DELETE` | `/queue/{id}`                          | Remove a job from the queue                              |
+
+## Database schema
+
+SQLite (`backend/bot.db`, WAL mode):
+
+- `settings`: key/value pairs (default token, GitHub profile, `queue_paused`).
+- `repos`: one row per connected repository, with its permissions and sync state.
+- `issues`: mirrored GitHub issues plus workflow fields (branch, AI summary, PR URL, changed files…).
+- `job_queue`: AI jobs with status `WAITING`, `ACTIVE`, `PAUSED` or `CANCELLED`, plus priority and position.
+- `issue_messages`: conversation log between the agent and a human.
+- `history_fts`: an FTS5 index of commit subjects, bodies and changed files.
+
+## Security notes
+
+- GitHub tokens are stored **in plain text** in `bot.db`. Protect the VPS, and prefer fine-grained, least-privilege PATs (read-only for office repositories).
+- Always set `API_SECRET` in production. Without it the API is open to anyone who can reach port 8085.
+- CORS is `*`. Access is controlled by the API key and the Netlify proxy, so consider firewalling port 8085 so that only Netlify can reach it.
+- Never commit `.env` files or `bot.db`; both are already in `.gitignore`.
+
+## Roadmap
+
+- **Phase 2, AI worker:** take `WAITING` jobs from the queue, run the coding agent on an issue branch inside the cloned repo, enforce the per-repo Git permissions, and write results back (`ai_summary`, `changed_files`, `pr_url`, `NEEDS_INPUT` questions).
+- A `requirements.txt` for the backend.
+- Encryption at rest for stored tokens.
+
+---
+
+<sub>Favicon: "bot" icon from [Lucide](https://lucide.dev), ISC License.</sub>
