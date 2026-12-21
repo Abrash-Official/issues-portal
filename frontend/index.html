@@ -161,11 +161,15 @@
         <div id="heroStats" class="relative mt-6 grid grid-cols-2 gap-3 lg:grid-cols-4"></div>
       </div>
 
-      <div class="mb-4 flex items-center justify-between">
+      <div class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h2 class="flex items-center gap-2 text-base font-semibold">
           <i data-lucide="folder-git-2" class="h-5 w-5 text-indigo-500"></i> Repositories
           <span id="repoCountChip" class="chip bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">0</span>
         </h2>
+        <div class="relative w-full sm:w-72">
+          <i data-lucide="search" class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"></i>
+          <input id="repoSearch" oninput="repoSearch = this.value.trim().toLowerCase(); renderRepos()" type="search" autocomplete="off" placeholder="Search repositories…" class="input pl-9" />
+        </div>
       </div>
       <div id="reposGrid" class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         <div class="card h-44 animate-pulse"></div>
@@ -213,6 +217,7 @@
             <button onclick="setFilterTab('mine')" data-tab="mine" class="filter-tab">Assigned to Me</button>
             <button onclick="setFilterTab('queued')" data-tab="queued" class="filter-tab">Queued / Active</button>
             <button onclick="setFilterTab('paused')" data-tab="paused" class="filter-tab">Paused / Cancelled</button>
+            <button onclick="setFilterTab('pr')" data-tab="pr" class="filter-tab">Has PR</button>
           </div>
         </div>
 
@@ -321,10 +326,12 @@
                 <i data-lucide="rotate-cw" class="h-3 w-3"></i> Reload
               </button>
             </div>
-            <input id="ghRepoFilter" oninput="renderGhRepoOptions()" type="text" placeholder="Filter your repos..." class="input mb-2" />
-            <select id="ghRepoSelect" onchange="onSelectGhRepo()" class="input">
-              <option value="">-- Choose a repository or paste a link below --</option>
-            </select>
+            <div class="relative mb-2">
+              <i data-lucide="search" class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"></i>
+              <input id="ghRepoFilter" oninput="renderGhRepoOptions()" type="search" autocomplete="off" placeholder="Search your repositories by name or owner…" class="input pl-9" />
+            </div>
+            <div id="ghRepoList" class="scroll-thin max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900/60"></div>
+            <p id="ghRepoCount" class="mt-1.5 text-[11px] muted"></p>
           </div>
           <div>
             <label class="field-label" for="fRepoUrl">GitHub repository link</label>
@@ -420,6 +427,8 @@
     let queueData = { paused: false, active: null, waiting: [] };
     let ghReposCache = [];
     let toastTimer = null;
+    let selectedGhRepoUrl = '';
+    let repoSearch = '';
 
     function esc(str) {
       return String(str ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
@@ -617,7 +626,19 @@
         return;
       }
 
-      grid.innerHTML = repos.map(r => {
+      const shown = repos.filter(r =>
+        matchesQuery(`${r.display_name} ${r.github_owner}/${r.github_repo}`, repoSearch));
+      if (!shown.length) {
+        grid.innerHTML = `
+          <div class="col-span-full flex flex-col items-center rounded-2xl border border-dashed border-slate-300 px-6 py-12 text-center dark:border-slate-700">
+            <i data-lucide="search-x" class="mb-3 h-8 w-8 text-slate-300 dark:text-slate-600"></i>
+            <p class="text-sm muted">No repositories match “${esc(repoSearch)}”.</p>
+          </div>`;
+        refreshIcons();
+        return;
+      }
+
+      grid.innerHTML = shown.map(r => {
         const badge = permBadge(r);
         const clone = r.clone_status === 'READY'
           ? '<span class="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"><span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>Cloned</span>'
@@ -739,11 +760,32 @@
         RUNNING: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30',
         NEEDS_INPUT: 'bg-violet-50 text-violet-700 ring-1 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30',
         READY_FOR_REVIEW: 'bg-teal-50 text-teal-700 ring-1 ring-teal-200 dark:bg-teal-500/10 dark:text-teal-300 dark:ring-teal-500/30',
+        PR_LINKED: 'bg-fuchsia-50 text-fuchsia-700 ring-1 ring-fuchsia-200 dark:bg-fuchsia-500/10 dark:text-fuchsia-300 dark:ring-fuchsia-500/30',
         PAUSED: 'bg-yellow-50 text-yellow-700 ring-1 ring-yellow-200 dark:bg-yellow-500/10 dark:text-yellow-300 dark:ring-yellow-500/30',
         CANCELLED: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30',
       };
       const cls = map[wf] || map.OPEN;
       return `<span class="chip ${cls}">${esc(String(wf || 'OPEN').replaceAll('_', ' '))}</span>`;
+    }
+
+    // Linked PRs that block the AI: open or merged (a PR closed without merging does not count).
+    function activePrs(iss) {
+      return (iss.linked_prs || []).filter(p => ['OPEN', 'MERGED'].includes((p.state || '').toUpperCase()));
+    }
+
+    function prChip(pr) {
+      const merged = (pr.state || '').toUpperCase() === 'MERGED';
+      const closed = (pr.state || '').toUpperCase() === 'CLOSED';
+      const tone = merged
+        ? 'bg-violet-50 text-violet-700 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30'
+        : closed
+          ? 'bg-slate-100 text-slate-500 ring-slate-200 line-through dark:bg-slate-700/50 dark:text-slate-400 dark:ring-slate-600'
+          : 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30';
+      const icon = merged ? 'git-merge' : closed ? 'git-pull-request-closed' : (pr.draft ? 'git-pull-request-draft' : 'git-pull-request');
+      const label = merged ? 'merged' : closed ? 'closed' : (pr.draft ? 'draft' : 'open');
+      return `<a href="${esc(pr.url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()"
+        title="${esc(pr.title)}${pr.author ? ' — by ' + esc(pr.author) : ''}"
+        class="chip ring-1 hover:underline ${tone}"><i data-lucide="${icon}" class="h-3 w-3"></i>PR #${pr.number} · ${label}</a>`;
     }
 
     function labelChip(lb) {
@@ -762,6 +804,7 @@
         if (filterTab === 'mine' && !isMine) return false;
         if (filterTab === 'queued' && !['QUEUED', 'RUNNING', 'PENDING_DEBOUNCE'].includes(iss.workflow_status)) return false;
         if (filterTab === 'paused' && !['PAUSED', 'CANCELLED'].includes(iss.workflow_status)) return false;
+        if (filterTab === 'pr' && !activePrs(iss).length) return false;
         if (labelSel && !(iss.labels || []).some(l => l.name === labelSel)) return false;
         if (q) {
           const hay = `#${iss.issue_number} ${iss.title} ${(iss.assignees || []).map(a => a.login).join(' ')}`.toLowerCase();
@@ -798,8 +841,12 @@
           : '<span class="text-[11px] text-slate-400">Unassigned</span>';
 
         const wf = iss.workflow_status;
+        const prs = activePrs(iss);
         let actions = '';
-        if (wf === 'PAUSED' || wf === 'CANCELLED') {
+        if (prs.length && !['RUNNING', 'NEEDS_INPUT'].includes(wf)) {
+          // A PR already exists: the AI will not start, so offer the PR instead of "Queue AI".
+          actions = `<a href="${esc(prs[0].url)}" target="_blank" rel="noopener" class="btn-outline btn-sm"><i data-lucide="git-pull-request" class="h-3.5 w-3.5"></i>View PR</a>`;
+        } else if (wf === 'PAUSED' || wf === 'CANCELLED') {
           actions = `<button onclick="issueAction(${iss.id}, 'resume')" class="btn-success btn-sm"><i data-lucide="play" class="h-3.5 w-3.5"></i>Resume</button>`;
         } else if (wf === 'QUEUED' || wf === 'PENDING_DEBOUNCE') {
           actions = `
@@ -823,6 +870,7 @@
                     <span>#${iss.issue_number} by ${esc(iss.author_login)}</span>
                     <span class="inline-flex items-center gap-1"><i data-lucide="message-square" class="h-3 w-3"></i>${iss.comments_count}</span>
                     ${statusChip(wf)}
+                    ${(iss.linked_prs || []).map(prChip).join('')}
                   </div>
                 </div>
               </div>
@@ -848,7 +896,12 @@
           renderIssues();
         }
         toast(`Issue updated: ${action}`);
-      } catch (e) { toast(e.message); }
+      } catch (e) {
+        toast(e.message);
+        // The server may have changed the issue (e.g. marked it "PR linked"), so refresh.
+        if (activeRepo) openRepo(activeRepo.id);
+        loadQueue().catch(() => {});
+      }
     }
 
     async function openIssueDetail(issueId) {
@@ -866,6 +919,22 @@
         const data = await api(`/api/issues/${issueId}`);
         const iss = data.issue;
         document.getElementById('detailTitle').textContent = `#${iss.issue_number} ${iss.title}`;
+        const blocked = activePrs(iss).length > 0;
+        const prsHtml = (iss.linked_prs || []).length ? `
+          <div class="rounded-xl border border-fuchsia-200 bg-fuchsia-50/60 p-4 dark:border-fuchsia-500/30 dark:bg-fuchsia-500/10">
+            <div class="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-fuchsia-700 dark:text-fuchsia-300">
+              <i data-lucide="git-pull-request" class="h-3.5 w-3.5"></i> Linked pull requests
+            </div>
+            ${blocked ? '<p class="mb-3 text-sm text-fuchsia-800 dark:text-fuchsia-200">A pull request already exists for this issue, so the AI will not start it. Work that was already running is allowed to finish.</p>' : ''}
+            <div class="space-y-2">
+              ${iss.linked_prs.map(pr => `
+                <div class="flex flex-wrap items-center gap-2 text-sm">
+                  ${prChip(pr)}
+                  <span class="min-w-0 flex-1 truncate">${esc(pr.title)}</span>
+                  ${pr.author ? `<span class="text-xs muted">by ${esc(pr.author)}</span>` : ''}
+                </div>`).join('')}
+            </div>
+          </div>` : '';
         const commentsHtml = data.comments.length
           ? data.comments.map(c => `
               <div class="flex gap-3">
@@ -891,12 +960,14 @@
               </a>
             </div>
             <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
-              <button onclick="issueAction(${iss.id}, 'queue')" class="btn-primary"><i data-lucide="sparkles" class="h-4 w-4"></i>Queue AI</button>
+              <button onclick="issueAction(${iss.id}, 'queue')" ${blocked ? 'disabled title="A pull request already exists for this issue"' : ''} class="btn-primary"><i data-lucide="sparkles" class="h-4 w-4"></i>Queue AI</button>
               <button onclick="issueAction(${iss.id}, 'pause')" class="btn-outline"><i data-lucide="pause" class="h-4 w-4"></i>Pause</button>
               <button onclick="issueAction(${iss.id}, 'cancel')" class="btn-danger"><i data-lucide="x" class="h-4 w-4"></i>Cancel</button>
               <button onclick="issueAction(${iss.id}, 'resume')" class="btn-outline text-emerald-600 dark:text-emerald-400"><i data-lucide="play" class="h-4 w-4"></i>Resume</button>
             </div>
           </div>
+
+          ${prsHtml}
 
           <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/50">
             <div class="mb-2 text-xs font-semibold uppercase tracking-wider muted">Description</div>
@@ -920,42 +991,75 @@
       showOverlay('issueDrawer', false);
     }
 
+    function ghListMessage(icon, text) {
+      document.getElementById('ghRepoList').innerHTML =
+        `<div class="flex items-center gap-2 px-4 py-6 text-sm muted"><i data-lucide="${icon}" class="h-4 w-4"></i>${text}</div>`;
+      document.getElementById('ghRepoCount').textContent = '';
+      refreshIcons();
+    }
+
     async function loadGhRepos(force = false) {
-      const sel = document.getElementById('ghRepoSelect');
-      if (!ghInfo.connected) {
-        sel.innerHTML = '<option value="">Connect GitHub first to load repos</option>';
-        return;
-      }
-      if (!force && ghReposCache.length) {
-        renderGhRepoOptions();
-        return;
-      }
-      sel.innerHTML = '<option value="">Loading repositories from GitHub...</option>';
+      selectedGhRepoUrl = '';
+      if (!ghInfo.connected) return ghListMessage('plug', 'Connect GitHub first to load your repositories.');
+      if (!force && ghReposCache.length) return renderGhRepoOptions();
+      ghListMessage('loader-circle', 'Loading repositories from GitHub…');
       try {
         const data = await api('/api/github/repos');
         ghReposCache = data.repos || [];
         renderGhRepoOptions();
       } catch (e) {
-        sel.innerHTML = '<option value="">Could not load repos — paste link manually below</option>';
+        ghListMessage('triangle-alert', 'Could not load repos — paste the link manually below.');
       }
     }
 
-    function renderGhRepoOptions() {
-      const sel = document.getElementById('ghRepoSelect');
-      const q = (document.getElementById('ghRepoFilter').value || '').trim().toLowerCase();
-      const filtered = ghReposCache.filter(r => r.full_name.toLowerCase().includes(q));
-      sel.innerHTML = '<option value="">-- Choose a repository or paste a link below --</option>' +
-        filtered.map(r => `<option value="${esc(r.html_url)}">${esc(r.full_name)} ${r.private ? '(Private)' : '(Public)'}</option>`).join('');
+    // Search matches every word anywhere in "owner/name", so "hhrc mig" finds digitaltribe-dev/hhrc-migration.
+    function matchesQuery(text, q) {
+      const hay = text.toLowerCase();
+      return q.split(/\s+/).filter(Boolean).every(w => hay.includes(w));
     }
 
-    function onSelectGhRepo() {
-      const url = document.getElementById('ghRepoSelect').value;
-      if (!url) return;
+    function renderGhRepoOptions() {
+      if (!ghReposCache.length) return;
+      const q = (document.getElementById('ghRepoFilter').value || '').trim().toLowerCase();
+      const connected = new Set(repos.map(r => `${r.github_owner}/${r.github_repo}`.toLowerCase()));
+      const filtered = ghReposCache.filter(r => matchesQuery(r.full_name, q));
+      const list = document.getElementById('ghRepoList');
+      document.getElementById('ghRepoCount').textContent =
+        q ? `${filtered.length} of ${ghReposCache.length} repositories match` : `${ghReposCache.length} repositories`;
+      if (!filtered.length) {
+        return ghListMessage('search-x', `No repositories match “${esc(q)}”.`);
+      }
+      const keepScroll = list.scrollTop;
+      list.innerHTML = filtered.map(r => {
+        const [owner, name] = r.full_name.split('/');
+        const selected = r.html_url === selectedGhRepoUrl;
+        const added = connected.has(r.full_name.toLowerCase());
+        return `
+          <button type="button" onclick="onSelectGhRepo('${esc(r.html_url)}')"
+            class="flex w-full items-center gap-3 border-b border-slate-100 px-3 py-2.5 text-left transition last:border-0 hover:bg-indigo-50/60 dark:border-slate-800 dark:hover:bg-indigo-500/10 ${selected ? 'bg-indigo-50 dark:bg-indigo-500/15' : ''}">
+            <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${r.private ? 'bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400' : 'bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400'}">
+              <i data-lucide="${r.private ? 'lock' : 'globe'}" class="h-4 w-4"></i>
+            </span>
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-sm font-medium">${esc(name)}</span>
+              <span class="block truncate text-[11px] muted">${esc(owner)} · ${r.private ? 'Private' : 'Public'} · ${esc(r.default_branch)}</span>
+            </span>
+            ${added ? '<span class="chip shrink-0 bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">Added</span>' : ''}
+            ${selected ? '<i data-lucide="circle-check" class="h-5 w-5 shrink-0 text-indigo-600 dark:text-indigo-400"></i>' : ''}
+          </button>`;
+      }).join('');
+      list.scrollTop = keepScroll;
+      refreshIcons();
+    }
+
+    function onSelectGhRepo(url) {
       const found = ghReposCache.find(r => r.html_url === url);
       if (!found) return;
+      selectedGhRepoUrl = url;
       document.getElementById('fRepoUrl').value = found.html_url;
       document.getElementById('fDisplayName').value = found.name;
       document.getElementById('fDefaultBranch').value = found.default_branch || '';
+      renderGhRepoOptions();
     }
 
     function openAddRepoModal() {

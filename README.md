@@ -31,6 +31,7 @@
 
 - **Connect GitHub** with a Personal Access Token (fine-grained PAT recommended). The token is verified against the GitHub API, and your login, name and avatar are stored.
 - **Add repositories** by picking one from your GitHub account or pasting a link (`https://github.com/owner/repo`, `owner/repo`, or `git@github.com:owner/repo.git`). The backend clones the repo locally and syncs its open issues.
+- **Search** connected repositories, and search your GitHub repositories by name or owner when adding one.
 - **Browse issues** in a GitHub-style list: filter by *All open*, *Assigned to me*, *Queued / active* or *Paused / cancelled*, search by `#number`, title or assignee, and filter by label.
 - **Inspect an issue** in a side drawer showing its description, labels and live GitHub comments.
 - **Auto-queue assigned issues.** When an issue is assigned to your username, it waits through a configurable *debounce* (default 150 s, so accidental assignments can be undone), then enters the queue automatically. Issues carrying a *skip label* (`no-claude`, `already fixed`, `needs-human` by default) are ignored.
@@ -106,6 +107,7 @@ Every synced issue has a `workflow_status`:
 | `NEEDS_INPUT`      | The agent asked a question and needs a human.                                  |
 | `READY_FOR_REVIEW` | A fix is ready on an issue branch.                                             |
 | `PR_OPENED`        | A pull request was created.                                                    |
+| `PR_LINKED`        | Someone (you or anyone else) already linked a PR, so the AI will not start it. |
 | `PAUSED`           | Manually paused; its queue job is held.                                        |
 | `CANCELLED`        | Manually cancelled; its queue job is dropped.                                  |
 
@@ -115,6 +117,12 @@ Sync rules (`db.sync_repo_issues`):
 2. Once the debounce has elapsed and the issue is still eligible, it is enqueued with priority 2.
 3. If you are unassigned during the debounce, the issue returns to `OPEN`. If you are unassigned while it is auto-queued, the queue job is cancelled.
 4. Issues that disappear from GitHub's open list are marked `closed`, and their waiting jobs are cancelled.
+5. **Linked pull requests.** Every sync also asks GitHub's GraphQL API which PRs are linked to each open issue: the ones shown in the issue's *Development* section, linked with `Fixes #123` or by hand.
+   - If an **open or merged** PR exists and the AI has **not started** (`OPEN`, `PENDING_DEBOUNCE`, `QUEUED` or `PAUSED`), its waiting job is cancelled and the issue becomes `PR_LINKED`.
+   - If the AI is **already working** on it (an `ACTIVE` job, or `RUNNING` / `NEEDS_INPUT`), it is left to finish.
+   - "Queue AI" and "Resume" on an issue with a linked PR are refused with `409 Conflict`.
+   - If the PR is **closed without merging**, the issue returns to `OPEN` and normal auto-queueing applies again.
+   - If GitHub can't be reached, the previously stored links are kept.
 
 The queue is ordered by `ACTIVE` first, then priority (1 before 2), then manual position, then creation time.
 
@@ -250,7 +258,7 @@ SQLite (`backend/bot.db`, WAL mode):
 
 ## Roadmap
 
-- **Phase 2, AI worker:** take `WAITING` jobs from the queue, run the coding agent on an issue branch inside the cloned repo, enforce the per-repo Git permissions, and write results back (`ai_summary`, `changed_files`, `pr_url`, `NEEDS_INPUT` questions).
+- **Phase 2, AI worker:** take `WAITING` jobs from the queue (re-checking for a linked PR just before it starts, so a PR opened in the last poll interval is also respected), run the coding agent on an issue branch inside the cloned repo, enforce the per-repo Git permissions, and write results back (`ai_summary`, `changed_files`, `pr_url`, `NEEDS_INPUT` questions).
 - A `requirements.txt` for the backend.
 - Encryption at rest for stored tokens.
 

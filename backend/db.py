@@ -19,7 +19,20 @@ PROTECTED_STATUSES = {
     "REJECTED",
     "ALREADY_FIXED",
     "OUT_OF_SCOPE",
+    "PR_LINKED",
 }
+
+# Statuses where the AI has not started work yet. If a pull request already
+# exists for the issue (opened by a human or anyone else), these are stopped.
+NOT_STARTED_STATUSES = {"OPEN", "PENDING_DEBOUNCE", "QUEUED", "PAUSED"}
+
+# A linked PR "counts" while it is open or merged; a PR closed without merging
+# no longer blocks the issue.
+ACTIVE_PR_STATES = {"OPEN", "MERGED"}
+
+
+def active_linked_prs(linked: list[dict] | None) -> list[dict]:
+    return [p for p in (linked or []) if (p.get("state") or "").upper() in ACTIVE_PR_STATES]
 
 
 def utc_now() -> str:
@@ -95,6 +108,7 @@ def init_db() -> None:
                 pr_description     TEXT,
                 pr_url             TEXT,
                 changed_files_json TEXT NOT NULL DEFAULT '[]',
+                linked_prs_json    TEXT NOT NULL DEFAULT '[]',
                 duplicate_ref      TEXT,
                 first_assigned_at  TEXT,
                 updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
@@ -139,6 +153,10 @@ def init_db() -> None:
             );
             """
         )
+        # Migrations for databases created before a column existed.
+        issue_cols = {r["name"] for r in conn.execute("PRAGMA table_info(issues)").fetchall()}
+        if "linked_prs_json" not in issue_cols:
+            conn.execute("ALTER TABLE issues ADD COLUMN linked_prs_json TEXT NOT NULL DEFAULT '[]'")
         conn.commit()
     finally:
         conn.close()
@@ -322,6 +340,19 @@ def enqueue_issue(
     if own:
         conn = get_conn()
     try:
+        linked_row = conn.execute(
+            "SELECT linked_prs_json FROM issues WHERE id = ?", (issue_row_id,)
+        ).fetchone()
+        if linked_row and active_linked_prs(json.loads(linked_row["linked_prs_json"] or "[]")):
+            # Someone already opened a PR for this issue: never start the AI on it.
+            conn.execute(
+                "UPDATE issues SET workflow_status = 'PR_LINKED', first_assigned_at = NULL, "
+                "updated_at = ? WHERE id = ?",
+                (utc_now(), issue_row_id),
+            )
+            if own:
+                conn.commit()
+            return 0
         existing = conn.execute(
             "SELECT id FROM job_queue WHERE issue_row_id = ? AND status IN ('WAITING', 'ACTIVE')",
             (issue_row_id,),
@@ -348,7 +379,28 @@ def enqueue_issue(
             conn.close()
 
 
-def sync_repo_issues(repo: dict, gh_issues: list[dict]) -> dict:
+def _stop_not_started(conn: sqlite3.Connection, row_id: int, now_str: str) -> None:
+    """Cancel queued/paused jobs and mark the issue as handled by a linked PR."""
+    conn.execute(
+        "UPDATE job_queue SET status = 'CANCELLED' "
+        "WHERE issue_row_id = ? AND status IN ('WAITING', 'PAUSED')",
+        (row_id,),
+    )
+    conn.execute(
+        "UPDATE issues SET workflow_status = 'PR_LINKED', first_assigned_at = NULL, "
+        "updated_at = ? WHERE id = ?",
+        (now_str, row_id),
+    )
+
+
+def sync_repo_issues(
+    repo: dict, gh_issues: list[dict], linked_prs: dict[int, list[dict]] | None = None
+) -> dict:
+    """Mirror GitHub's open issues into the database and drive auto-queueing.
+
+    linked_prs maps issue number -> linked pull requests. None means GitHub
+    could not be asked this time, so the stored links are kept as they are.
+    """
     repo_id = repo["id"]
     target_user = (repo.get("github_username") or "").strip().lower()
     auto_trigger = bool(repo.get("auto_trigger_assigned", 1))
@@ -362,7 +414,7 @@ def sync_repo_issues(repo: dict, gh_issues: list[dict]) -> dict:
     now_dt = datetime.now(timezone.utc)
 
     conn = get_conn()
-    stats = {"synced": 0, "queued": 0, "debouncing": 0, "closed": 0}
+    stats = {"synced": 0, "queued": 0, "debouncing": 0, "closed": 0, "pr_linked": 0}
     try:
         open_numbers = set()
         for item in gh_issues:
@@ -387,15 +439,26 @@ def sync_repo_issues(repo: dict, gh_issues: list[dict]) -> dict:
             eligible_for_auto = auto_trigger and is_assigned_to_me and not has_skip_label
 
             existing = conn.execute(
-                "SELECT id, workflow_status, first_assigned_at FROM issues "
+                "SELECT id, workflow_status, first_assigned_at, linked_prs_json FROM issues "
                 "WHERE repo_id = ? AND issue_number = ?",
                 (repo_id, num),
             ).fetchone()
 
+            if linked_prs is not None:
+                linked = linked_prs.get(num, [])
+            elif existing is not None:
+                linked = json.loads(existing["linked_prs_json"] or "[]")
+            else:
+                linked = []
+            has_pr = bool(active_linked_prs(linked))
+
             if existing is None:
                 initial_status = "OPEN"
                 first_assigned = None
-                if eligible_for_auto:
+                if has_pr:
+                    initial_status = "PR_LINKED"
+                    stats["pr_linked"] += 1
+                elif eligible_for_auto:
                     if debounce_sec <= 0:
                         initial_status = "QUEUED"
                     else:
@@ -409,8 +472,8 @@ def sync_repo_issues(repo: dict, gh_issues: list[dict]) -> dict:
                         repo_id, issue_number, title, url, body_text, gh_state,
                         author_login, author_avatar, assignees_json, labels_json,
                         comments_count, gh_created_at, gh_updated_at,
-                        workflow_status, first_assigned_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        workflow_status, first_assigned_at, updated_at, linked_prs_json
+                    ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         repo_id,
@@ -428,6 +491,7 @@ def sync_repo_issues(repo: dict, gh_issues: list[dict]) -> dict:
                         initial_status,
                         first_assigned,
                         now_str,
+                        json.dumps(linked),
                     ),
                 )
                 if initial_status == "QUEUED":
@@ -443,7 +507,8 @@ def sync_repo_issues(repo: dict, gh_issues: list[dict]) -> dict:
                     UPDATE issues
                     SET title = ?, url = ?, body_text = ?, gh_state = 'open',
                         author_login = ?, author_avatar = ?, assignees_json = ?,
-                        labels_json = ?, comments_count = ?, gh_updated_at = ?, updated_at = ?
+                        labels_json = ?, comments_count = ?, gh_updated_at = ?, updated_at = ?,
+                        linked_prs_json = ?
                     WHERE id = ?
                     """,
                     (
@@ -457,9 +522,32 @@ def sync_repo_issues(repo: dict, gh_issues: list[dict]) -> dict:
                         int(item.get("comments", 0)),
                         item.get("updated_at", ""),
                         now_str,
+                        json.dumps(linked),
                         row_id,
                     ),
                 )
+
+                has_active_job = conn.execute(
+                    "SELECT 1 FROM job_queue WHERE issue_row_id = ? AND status = 'ACTIVE'",
+                    (row_id,),
+                ).fetchone()
+
+                if has_pr:
+                    # A PR already exists. Work the AI has not started is stopped;
+                    # anything already running is left to finish.
+                    if wf in NOT_STARTED_STATUSES and not has_active_job:
+                        _stop_not_started(conn, row_id, now_str)
+                        stats["pr_linked"] += 1
+                    stats["synced"] += 1
+                    continue
+
+                if wf == "PR_LINKED":
+                    # The linked PR was closed without merging: the issue is open again.
+                    conn.execute(
+                        "UPDATE issues SET workflow_status = 'OPEN', updated_at = ? WHERE id = ?",
+                        (now_str, row_id),
+                    )
+                    wf = "OPEN"
 
                 if wf == "OPEN" and eligible_for_auto:
                     if debounce_sec <= 0:
@@ -586,6 +674,7 @@ def list_issues(repo_id: int, include_closed: bool = False) -> list[dict]:
             item["assignees"] = json.loads(item.pop("assignees_json", "[]") or "[]")
             item["labels"] = json.loads(item.pop("labels_json", "[]") or "[]")
             item["changed_files"] = json.loads(item.pop("changed_files_json", "[]") or "[]")
+            item["linked_prs"] = json.loads(item.pop("linked_prs_json", "[]") or "[]")
             out.append(item)
         return out
     finally:
@@ -611,6 +700,7 @@ def get_issue(issue_row_id: int) -> dict | None:
         item["assignees"] = json.loads(item.pop("assignees_json", "[]") or "[]")
         item["labels"] = json.loads(item.pop("labels_json", "[]") or "[]")
         item["changed_files"] = json.loads(item.pop("changed_files_json", "[]") or "[]")
+        item["linked_prs"] = json.loads(item.pop("linked_prs_json", "[]") or "[]")
         return item
     finally:
         conn.close()
@@ -645,6 +735,13 @@ def set_issue_workflow(issue_row_id: int, action: str) -> dict | None:
                 (now_str, issue_row_id),
             )
         elif action == "resume":
+            linked = conn.execute(
+                "SELECT linked_prs_json FROM issues WHERE id = ?", (issue_row_id,)
+            ).fetchone()
+            if active_linked_prs(json.loads(linked["linked_prs_json"] or "[]")):
+                _stop_not_started(conn, issue_row_id, now_str)
+                conn.commit()
+                return get_issue(issue_row_id)
             paused_job = conn.execute(
                 "SELECT id FROM job_queue WHERE issue_row_id = ? AND status = 'PAUSED' ORDER BY id DESC LIMIT 1",
                 (issue_row_id,),

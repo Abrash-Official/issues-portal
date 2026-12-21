@@ -79,6 +79,75 @@ async def fetch_open_issues(owner: str, repo: str, token: str) -> list[dict]:
     return issues
 
 
+LINKED_PRS_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(states: OPEN, first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
+          nodes { number title url state isDraft author { login } }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+async def fetch_linked_prs(owner: str, repo: str, token: str) -> dict[int, list[dict]] | None:
+    """Pull requests linked to each open issue (the PRs GitHub shows in the
+    issue's "Development" section, e.g. via "Fixes #123" or a manual link).
+
+    Returns {issue_number: [pr, ...]} where pr["state"] is OPEN, MERGED or CLOSED,
+    or None if GitHub could not be queried (callers then keep what they knew).
+    """
+    result: dict[int, list[dict]] = {}
+    cursor = None
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            for _ in range(10):
+                resp = await client.post(
+                    f"{GITHUB_API}/graphql",
+                    headers=_headers(token),
+                    json={
+                        "query": LINKED_PRS_QUERY,
+                        "variables": {"owner": owner, "name": repo, "cursor": cursor},
+                    },
+                )
+                if resp.status_code != 200:
+                    return None
+                payload = resp.json()
+                if payload.get("errors"):
+                    return None
+                issues = ((payload.get("data") or {}).get("repository") or {}).get("issues") or {}
+                for node in issues.get("nodes") or []:
+                    prs = []
+                    for pr in (node.get("closedByPullRequestsReferences") or {}).get("nodes") or []:
+                        if not pr:
+                            continue
+                        prs.append(
+                            {
+                                "number": pr.get("number"),
+                                "title": pr.get("title") or "",
+                                "url": pr.get("url") or "",
+                                "state": pr.get("state") or "OPEN",
+                                "draft": bool(pr.get("isDraft")),
+                                "author": (pr.get("author") or {}).get("login", ""),
+                            }
+                        )
+                    if prs:
+                        result[int(node["number"])] = prs
+                page = issues.get("pageInfo") or {}
+                if not page.get("hasNextPage"):
+                    break
+                cursor = page.get("endCursor")
+    except httpx.HTTPError:
+        return None
+    return result
+
+
 async def fetch_issue_comments(owner: str, repo: str, issue_number: int, token: str) -> list[dict]:
     async with httpx.AsyncClient(timeout=20) as client:
         resp = await client.get(

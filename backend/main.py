@@ -52,7 +52,10 @@ async def sync_single_repo(repo_id: int) -> dict:
         gh_issues = await gh.fetch_open_issues(
             repo["github_owner"], repo["github_repo"], token
         )
-        stats = db.sync_repo_issues(repo, gh_issues)
+        linked_prs = await gh.fetch_linked_prs(
+            repo["github_owner"], repo["github_repo"], token
+        )
+        stats = db.sync_repo_issues(repo, gh_issues, linked_prs)
         db.update_repo(
             repo_id,
             {
@@ -326,6 +329,18 @@ async def api_issue_detail(issue_row_id: int):
 async def api_issue_action(issue_row_id: int, action: str):
     if action not in ("queue", "pause", "cancel", "resume"):
         raise HTTPException(status_code=400, detail="Unsupported action")
+    if action in ("queue", "resume"):
+        current = db.get_issue(issue_row_id)
+        if not current:
+            raise HTTPException(status_code=404, detail="Issue not found")
+        prs = db.active_linked_prs(current.get("linked_prs"))
+        if prs:
+            db.set_issue_workflow(issue_row_id, "resume")  # marks it PR_LINKED, cancels waiting jobs
+            nums = ", ".join(f"#{p['number']}" for p in prs)
+            raise HTTPException(
+                status_code=409,
+                detail=f"Issue already has a linked pull request ({nums}); the AI will not start it.",
+            )
     updated = db.set_issue_workflow(issue_row_id, action)
     if not updated:
         raise HTTPException(status_code=404, detail="Issue not found")
