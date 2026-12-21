@@ -360,3 +360,4 @@ async def api_queue_priority(queue_id: int, body: PriorityBody):
 async def api_delete_queue_item(queue_id: int):
     db.remove_queue_item(queue_id)
     return db.list_queue()
+
