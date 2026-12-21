@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+backend/.env
+frontend/.env
+backend/bot.db
+backend/bot.db-wal
+backend/bot.db-shm
+backend/repos/
+backend/cache/
+frontend/.netlify/
+node_modules/

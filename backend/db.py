@@ -1,0 +1,748 @@
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "bot.db"
+
+PROTECTED_STATUSES = {
+    "PENDING_DEBOUNCE",
+    "QUEUED",
+    "RUNNING",
+    "NEEDS_INPUT",
+    "READY_FOR_REVIEW",
+    "PR_OPENED",
+    "PAUSED",
+    "CANCELLED",
+    "ACCEPTED",
+    "REJECTED",
+    "ALREADY_FIXED",
+    "OUT_OF_SCOPE",
+}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db() -> None:
+    conn = get_conn()
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS repos (
+                id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug                  TEXT UNIQUE NOT NULL,
+                display_name          TEXT NOT NULL,
+                github_owner          TEXT NOT NULL,
+                github_repo           TEXT NOT NULL,
+                repo_url              TEXT NOT NULL,
+                default_branch        TEXT NOT NULL DEFAULT 'master',
+                local_path            TEXT NOT NULL,
+                token_override        TEXT,
+                git_author_name       TEXT NOT NULL,
+                git_author_email      TEXT NOT NULL,
+                github_username       TEXT NOT NULL,
+                allow_branch_commit   INTEGER NOT NULL DEFAULT 1,
+                allow_branch_push     INTEGER NOT NULL DEFAULT 0,
+                allow_auto_pr         INTEGER NOT NULL DEFAULT 0,
+                auto_trigger_assigned INTEGER NOT NULL DEFAULT 1,
+                debounce_seconds      INTEGER NOT NULL DEFAULT 150,
+                skip_labels           TEXT NOT NULL DEFAULT 'no-claude,already fixed,needs-human',
+                clone_status          TEXT NOT NULL DEFAULT 'CLONING',
+                clone_error           TEXT,
+                last_commit_sha       TEXT,
+                last_synced_at        TEXT,
+                enabled               INTEGER NOT NULL DEFAULT 1,
+                created_at            TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS issues (
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_id            INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                issue_number       INTEGER NOT NULL,
+                title              TEXT NOT NULL,
+                url                TEXT NOT NULL,
+                body_text          TEXT,
+                gh_state           TEXT NOT NULL DEFAULT 'open',
+                author_login       TEXT,
+                author_avatar      TEXT,
+                assignees_json     TEXT NOT NULL DEFAULT '[]',
+                labels_json        TEXT NOT NULL DEFAULT '[]',
+                comments_count     INTEGER NOT NULL DEFAULT 0,
+                gh_created_at      TEXT,
+                gh_updated_at      TEXT,
+                workflow_status    TEXT NOT NULL DEFAULT 'OPEN',
+                branch_name        TEXT,
+                claude_session     TEXT,
+                ai_summary         TEXT,
+                ai_question        TEXT,
+                pr_title           TEXT,
+                pr_description     TEXT,
+                pr_url             TEXT,
+                changed_files_json TEXT NOT NULL DEFAULT '[]',
+                duplicate_ref      TEXT,
+                first_assigned_at  TEXT,
+                updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(repo_id, issue_number)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_issues_repo_state
+                ON issues (repo_id, gh_state, workflow_status);
+
+            CREATE TABLE IF NOT EXISTS job_queue (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_id      INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                issue_row_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+                job_type     TEXT NOT NULL DEFAULT 'INITIAL_FIX',
+                priority     INTEGER NOT NULL DEFAULT 2,
+                position     INTEGER NOT NULL DEFAULT 0,
+                is_manual    INTEGER NOT NULL DEFAULT 0,
+                user_prompt  TEXT,
+                reset_target TEXT,
+                status       TEXT NOT NULL DEFAULT 'WAITING',
+                created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_queue_order
+                ON job_queue (status, priority ASC, position ASC, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS issue_messages (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                issue_row_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+                sender       TEXT NOT NULL,
+                message      TEXT NOT NULL,
+                created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+                repo_id UNINDEXED,
+                ref_type,
+                ref_id,
+                title,
+                body,
+                files_changed
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_setting(key: str, default: str = "") -> str:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+    finally:
+        conn.close()
+
+
+def set_setting(key: str, value: str) -> None:
+    conn = get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_repo_token(repo: dict) -> str:
+    if repo.get("token_override"):
+        return repo["token_override"]
+    return get_setting("github_default_token", "")
+
+
+def list_repos() -> list[dict]:
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT * FROM repos ORDER BY created_at DESC").fetchall()
+        result = []
+        for r in rows:
+            item = dict(r)
+            repo_id = item["id"]
+            username = (item.get("github_username") or "").lower()
+            issues = conn.execute(
+                "SELECT assignees_json, workflow_status FROM issues "
+                "WHERE repo_id = ? AND gh_state = 'open'",
+                (repo_id,),
+            ).fetchall()
+            open_count = len(issues)
+            assigned_count = 0
+            queued_count = 0
+            for iss in issues:
+                assignees = json.loads(iss["assignees_json"] or "[]")
+                if any((a.get("login") or "").lower() == username for a in assignees):
+                    assigned_count += 1
+                if iss["workflow_status"] in ("QUEUED", "RUNNING", "PENDING_DEBOUNCE"):
+                    queued_count += 1
+            item["has_token_override"] = bool(item.pop("token_override", None))
+            item["open_issues_count"] = open_count
+            item["assigned_to_me_count"] = assigned_count
+            item["queued_count"] = queued_count
+            result.append(item)
+        return result
+    finally:
+        conn.close()
+
+
+def get_repo(repo_id: int, include_secret: bool = False) -> dict | None:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM repos WHERE id = ?", (repo_id,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        if not include_secret:
+            item["has_token_override"] = bool(item.pop("token_override", None))
+        return item
+    finally:
+        conn.close()
+
+
+def create_repo(data: dict) -> dict:
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO repos (
+                slug, display_name, github_owner, github_repo, repo_url,
+                default_branch, local_path, token_override, git_author_name,
+                git_author_email, github_username, allow_branch_commit,
+                allow_branch_push, allow_auto_pr, auto_trigger_assigned,
+                debounce_seconds, skip_labels, clone_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CLONING')
+            """,
+            (
+                data["slug"],
+                data["display_name"],
+                data["github_owner"],
+                data["github_repo"],
+                data["repo_url"],
+                data["default_branch"],
+                data["local_path"],
+                data.get("token_override") or None,
+                data["git_author_name"],
+                data["git_author_email"],
+                data["github_username"],
+                int(bool(data.get("allow_branch_commit", True))),
+                int(bool(data.get("allow_branch_push", False))),
+                int(bool(data.get("allow_auto_pr", False))),
+                int(bool(data.get("auto_trigger_assigned", True))),
+                int(data.get("debounce_seconds", 150)),
+                data.get("skip_labels", "no-claude,already fixed,needs-human"),
+            ),
+        )
+        conn.commit()
+        return get_repo(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def update_repo(repo_id: int, fields: dict) -> dict | None:
+    allowed = {
+        "display_name",
+        "default_branch",
+        "token_override",
+        "git_author_name",
+        "git_author_email",
+        "github_username",
+        "allow_branch_commit",
+        "allow_branch_push",
+        "allow_auto_pr",
+        "auto_trigger_assigned",
+        "debounce_seconds",
+        "skip_labels",
+        "clone_status",
+        "clone_error",
+        "last_commit_sha",
+        "last_synced_at",
+        "enabled",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return get_repo(repo_id)
+    cols = ", ".join(f"{k} = ?" for k in updates)
+    vals = list(updates.values()) + [repo_id]
+    conn = get_conn()
+    try:
+        conn.execute(f"UPDATE repos SET {cols} WHERE id = ?", vals)
+        conn.commit()
+        return get_repo(repo_id)
+    finally:
+        conn.close()
+
+
+def delete_repo(repo_id: int) -> None:
+    conn = get_conn()
+    try:
+        conn.execute("DELETE FROM history_fts WHERE repo_id = ?", (repo_id,))
+        conn.execute("DELETE FROM repos WHERE id = ?", (repo_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _next_queue_position(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(MAX(position), 0) AS mx FROM job_queue WHERE status = 'WAITING'"
+    ).fetchone()
+    return int(row["mx"]) + 1
+
+
+def enqueue_issue(
+    repo_id: int,
+    issue_row_id: int,
+    job_type: str = "INITIAL_FIX",
+    priority: int = 2,
+    is_manual: bool = False,
+    user_prompt: str | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> int:
+    own = conn is None
+    if own:
+        conn = get_conn()
+    try:
+        existing = conn.execute(
+            "SELECT id FROM job_queue WHERE issue_row_id = ? AND status IN ('WAITING', 'ACTIVE')",
+            (issue_row_id,),
+        ).fetchone()
+        if existing:
+            return int(existing["id"])
+        pos = _next_queue_position(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO job_queue (repo_id, issue_row_id, job_type, priority, position, is_manual, user_prompt, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'WAITING')
+            """,
+            (repo_id, issue_row_id, job_type, priority, pos, int(is_manual), user_prompt),
+        )
+        conn.execute(
+            "UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?",
+            (utc_now(), issue_row_id),
+        )
+        if own:
+            conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        if own:
+            conn.close()
+
+
+def sync_repo_issues(repo: dict, gh_issues: list[dict]) -> dict:
+    repo_id = repo["id"]
+    target_user = (repo.get("github_username") or "").strip().lower()
+    auto_trigger = bool(repo.get("auto_trigger_assigned", 1))
+    debounce_sec = int(repo.get("debounce_seconds", 150))
+    skip_labels = {
+        s.strip().lower()
+        for s in (repo.get("skip_labels") or "").split(",")
+        if s.strip()
+    }
+    now_str = utc_now()
+    now_dt = datetime.now(timezone.utc)
+
+    conn = get_conn()
+    stats = {"synced": 0, "queued": 0, "debouncing": 0, "closed": 0}
+    try:
+        open_numbers = set()
+        for item in gh_issues:
+            num = int(item["number"])
+            open_numbers.add(num)
+            assignees = [
+                {"login": a.get("login", ""), "avatar_url": a.get("avatar_url", "")}
+                for a in item.get("assignees", [])
+            ]
+            labels = [
+                {
+                    "name": lb.get("name", ""),
+                    "color": lb.get("color", "6b7280"),
+                    "description": lb.get("description") or "",
+                }
+                for lb in item.get("labels", [])
+            ]
+            is_assigned_to_me = bool(target_user) and any(
+                (a["login"] or "").lower() == target_user for a in assignees
+            )
+            has_skip_label = any((lb["name"] or "").lower() in skip_labels for lb in labels)
+            eligible_for_auto = auto_trigger and is_assigned_to_me and not has_skip_label
+
+            existing = conn.execute(
+                "SELECT id, workflow_status, first_assigned_at FROM issues "
+                "WHERE repo_id = ? AND issue_number = ?",
+                (repo_id, num),
+            ).fetchone()
+
+            if existing is None:
+                initial_status = "OPEN"
+                first_assigned = None
+                if eligible_for_auto:
+                    if debounce_sec <= 0:
+                        initial_status = "QUEUED"
+                    else:
+                        initial_status = "PENDING_DEBOUNCE"
+                        stats["debouncing"] += 1
+                    first_assigned = now_str
+
+                cur = conn.execute(
+                    """
+                    INSERT INTO issues (
+                        repo_id, issue_number, title, url, body_text, gh_state,
+                        author_login, author_avatar, assignees_json, labels_json,
+                        comments_count, gh_created_at, gh_updated_at,
+                        workflow_status, first_assigned_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        repo_id,
+                        num,
+                        item.get("title", ""),
+                        item.get("html_url", ""),
+                        item.get("body") or "",
+                        (item.get("user") or {}).get("login", ""),
+                        (item.get("user") or {}).get("avatar_url", ""),
+                        json.dumps(assignees),
+                        json.dumps(labels),
+                        int(item.get("comments", 0)),
+                        item.get("created_at", ""),
+                        item.get("updated_at", ""),
+                        initial_status,
+                        first_assigned,
+                        now_str,
+                    ),
+                )
+                if initial_status == "QUEUED":
+                    enqueue_issue(repo_id, int(cur.lastrowid), priority=2, is_manual=False, conn=conn)
+                    stats["queued"] += 1
+            else:
+                row_id = int(existing["id"])
+                wf = existing["workflow_status"]
+                first_assigned = existing["first_assigned_at"]
+
+                conn.execute(
+                    """
+                    UPDATE issues
+                    SET title = ?, url = ?, body_text = ?, gh_state = 'open',
+                        author_login = ?, author_avatar = ?, assignees_json = ?,
+                        labels_json = ?, comments_count = ?, gh_updated_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        item.get("title", ""),
+                        item.get("html_url", ""),
+                        item.get("body") or "",
+                        (item.get("user") or {}).get("login", ""),
+                        (item.get("user") or {}).get("avatar_url", ""),
+                        json.dumps(assignees),
+                        json.dumps(labels),
+                        int(item.get("comments", 0)),
+                        item.get("updated_at", ""),
+                        now_str,
+                        row_id,
+                    ),
+                )
+
+                if wf == "OPEN" and eligible_for_auto:
+                    if debounce_sec <= 0:
+                        enqueue_issue(repo_id, row_id, priority=2, is_manual=False, conn=conn)
+                        stats["queued"] += 1
+                    else:
+                        conn.execute(
+                            "UPDATE issues SET workflow_status = 'PENDING_DEBOUNCE', "
+                            "first_assigned_at = ? WHERE id = ?",
+                            (now_str, row_id),
+                        )
+                        stats["debouncing"] += 1
+
+                elif wf == "PENDING_DEBOUNCE":
+                    if not eligible_for_auto:
+                        conn.execute(
+                            "UPDATE issues SET workflow_status = 'OPEN', "
+                            "first_assigned_at = NULL WHERE id = ?",
+                            (row_id,),
+                        )
+                    else:
+                        elapsed = debounce_sec
+                        if first_assigned:
+                            started = datetime.strptime(
+                                first_assigned, "%Y-%m-%d %H:%M:%S"
+                            ).replace(tzinfo=timezone.utc)
+                            elapsed = (now_dt - started).total_seconds()
+                        if elapsed >= debounce_sec:
+                            enqueue_issue(repo_id, row_id, priority=2, is_manual=False, conn=conn)
+                            stats["queued"] += 1
+                        else:
+                            stats["debouncing"] += 1
+
+                elif wf == "QUEUED" and not is_assigned_to_me:
+                    auto_job = conn.execute(
+                        "SELECT id FROM job_queue WHERE issue_row_id = ? "
+                        "AND status = 'WAITING' AND is_manual = 0",
+                        (row_id,),
+                    ).fetchone()
+                    if auto_job:
+                        conn.execute(
+                            "UPDATE job_queue SET status = 'CANCELLED' WHERE id = ?",
+                            (auto_job["id"],),
+                        )
+                        conn.execute(
+                            "UPDATE issues SET workflow_status = 'OPEN', "
+                            "first_assigned_at = NULL WHERE id = ?",
+                            (row_id,),
+                        )
+
+            stats["synced"] += 1
+
+        existing_open = conn.execute(
+            "SELECT id, issue_number, workflow_status FROM issues "
+            "WHERE repo_id = ? AND gh_state = 'open'",
+            (repo_id,),
+        ).fetchall()
+        for row in existing_open:
+            if int(row["issue_number"]) not in open_numbers:
+                conn.execute(
+                    "UPDATE issues SET gh_state = 'closed', updated_at = ? WHERE id = ?",
+                    (now_str, row["id"]),
+                )
+                conn.execute(
+                    "UPDATE job_queue SET status = 'CANCELLED' "
+                    "WHERE issue_row_id = ? AND status = 'WAITING'",
+                    (row["id"],),
+                )
+                stats["closed"] += 1
+
+        conn.execute(
+            "UPDATE repos SET last_synced_at = ? WHERE id = ?",
+            (now_str, repo_id),
+        )
+        conn.commit()
+        return stats
+    finally:
+        conn.close()
+
+
+def index_commits_fts(repo_id: int, commits: list[dict]) -> int:
+    if not commits:
+        return 0
+    conn = get_conn()
+    try:
+        conn.executemany(
+            "INSERT INTO history_fts (repo_id, ref_type, ref_id, title, body, files_changed) "
+            "VALUES (?, 'COMMIT', ?, ?, ?, ?)",
+            [
+                (
+                    repo_id,
+                    c["sha"],
+                    c["subject"],
+                    c["body"],
+                    c["files"],
+                )
+                for c in commits
+            ],
+        )
+        conn.commit()
+        return len(commits)
+    finally:
+        conn.close()
+
+
+def list_issues(repo_id: int, include_closed: bool = False) -> list[dict]:
+    conn = get_conn()
+    try:
+        sql = """
+            SELECT i.*, r.slug AS repo_slug, r.display_name AS repo_name,
+                   r.github_username AS repo_target_user
+            FROM issues i
+            JOIN repos r ON r.id = i.repo_id
+            WHERE i.repo_id = ?
+        """
+        params: list = [repo_id]
+        if not include_closed:
+            sql += " AND i.gh_state = 'open'"
+        sql += " ORDER BY i.issue_number DESC"
+        rows = conn.execute(sql, params).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["assignees"] = json.loads(item.pop("assignees_json", "[]") or "[]")
+            item["labels"] = json.loads(item.pop("labels_json", "[]") or "[]")
+            item["changed_files"] = json.loads(item.pop("changed_files_json", "[]") or "[]")
+            out.append(item)
+        return out
+    finally:
+        conn.close()
+
+
+def get_issue(issue_row_id: int) -> dict | None:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT i.*, r.slug AS repo_slug, r.display_name AS repo_name,
+                   r.github_owner, r.github_repo, r.github_username AS repo_target_user
+            FROM issues i
+            JOIN repos r ON r.id = i.repo_id
+            WHERE i.id = ?
+            """,
+            (issue_row_id,),
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["assignees"] = json.loads(item.pop("assignees_json", "[]") or "[]")
+        item["labels"] = json.loads(item.pop("labels_json", "[]") or "[]")
+        item["changed_files"] = json.loads(item.pop("changed_files_json", "[]") or "[]")
+        return item
+    finally:
+        conn.close()
+
+
+def set_issue_workflow(issue_row_id: int, action: str) -> dict | None:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, repo_id, workflow_status FROM issues WHERE id = ?",
+            (issue_row_id,),
+        ).fetchone()
+        if not row:
+            return None
+        now_str = utc_now()
+        if action == "pause":
+            conn.execute(
+                "UPDATE job_queue SET status = 'PAUSED' WHERE issue_row_id = ? AND status = 'WAITING'",
+                (issue_row_id,),
+            )
+            conn.execute(
+                "UPDATE issues SET workflow_status = 'PAUSED', updated_at = ? WHERE id = ?",
+                (now_str, issue_row_id),
+            )
+        elif action == "cancel":
+            conn.execute(
+                "UPDATE job_queue SET status = 'CANCELLED' WHERE issue_row_id = ? AND status IN ('WAITING', 'PAUSED')",
+                (issue_row_id,),
+            )
+            conn.execute(
+                "UPDATE issues SET workflow_status = 'CANCELLED', updated_at = ? WHERE id = ?",
+                (now_str, issue_row_id),
+            )
+        elif action == "resume":
+            paused_job = conn.execute(
+                "SELECT id FROM job_queue WHERE issue_row_id = ? AND status = 'PAUSED' ORDER BY id DESC LIMIT 1",
+                (issue_row_id,),
+            ).fetchone()
+            if paused_job:
+                conn.execute(
+                    "UPDATE job_queue SET status = 'WAITING' WHERE id = ?",
+                    (paused_job["id"],),
+                )
+                conn.execute(
+                    "UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?",
+                    (now_str, issue_row_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE issues SET workflow_status = 'OPEN', first_assigned_at = NULL, updated_at = ? WHERE id = ?",
+                    (now_str, issue_row_id),
+                )
+        elif action == "queue":
+            enqueue_issue(
+                int(row["repo_id"]),
+                issue_row_id,
+                job_type="INITIAL_FIX",
+                priority=2,
+                is_manual=True,
+                conn=conn,
+            )
+        conn.commit()
+        return get_issue(issue_row_id)
+    finally:
+        conn.close()
+
+
+def list_queue() -> dict:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT q.*, i.issue_number, i.title AS issue_title, i.url AS issue_url,
+                   i.workflow_status, r.display_name AS repo_name, r.slug AS repo_slug
+            FROM job_queue q
+            JOIN issues i ON i.id = q.issue_row_id
+            JOIN repos r ON r.id = q.repo_id
+            WHERE q.status IN ('ACTIVE', 'WAITING')
+            ORDER BY
+                CASE q.status WHEN 'ACTIVE' THEN 0 ELSE 1 END,
+                q.priority ASC,
+                q.position ASC,
+                q.created_at ASC
+            """
+        ).fetchall()
+        items = [dict(r) for r in rows]
+        active = [x for x in items if x["status"] == "ACTIVE"]
+        waiting = [x for x in items if x["status"] == "WAITING"]
+        return {
+            "paused": get_setting("queue_paused", "0") == "1",
+            "active": active[0] if active else None,
+            "waiting": waiting,
+        }
+    finally:
+        conn.close()
+
+
+def reorder_queue(ordered_ids: list[int]) -> None:
+    conn = get_conn()
+    try:
+        for idx, qid in enumerate(ordered_ids, start=1):
+            conn.execute(
+                "UPDATE job_queue SET position = ? WHERE id = ? AND status = 'WAITING'",
+                (idx, int(qid)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def set_queue_priority(queue_id: int, priority: int) -> None:
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE job_queue SET priority = ? WHERE id = ? AND status = 'WAITING'",
+            (int(priority), int(queue_id)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def remove_queue_item(queue_id: int) -> None:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT issue_row_id FROM job_queue WHERE id = ?", (queue_id,)).fetchone()
+        if row:
+            conn.execute("UPDATE job_queue SET status = 'CANCELLED' WHERE id = ?", (queue_id,))
+            conn.execute(
+                "UPDATE issues SET workflow_status = 'OPEN', updated_at = ? WHERE id = ? AND workflow_status = 'QUEUED'",
+                (utc_now(), row["issue_row_id"]),
+            )
+            conn.commit()
+    finally:
+        conn.close()
