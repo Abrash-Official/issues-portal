@@ -1,6 +1,7 @@
 [build]
   publish = "."
   functions = "netlify/functions"
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ."
 
 [[redirects]]
   from = "/api/*"
