@@ -1,0 +1,876 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Issue Automation Portal</title>
+  <script src="https://admin-portal-u.netlify.app/guard.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          borderRadius: {
+            DEFAULT: '6px',
+            md: '6px',
+            lg: '8px',
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .scroll-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+    .scroll-thin::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.35); border-radius: 4px; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 dark:bg-[#0d1117] dark:text-[#e6edf3] min-h-screen">
+
+  <header class="sticky top-0 z-30 border-b border-slate-200 dark:border-[#30363d] bg-white/95 dark:bg-[#161b22]/95 backdrop-blur">
+    <div class="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <button onclick="showReposView()" class="flex items-center gap-2 font-semibold text-sm tracking-tight hover:opacity-80">
+          <svg class="w-5 h-5 text-emerald-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>
+          </svg>
+          <span>Issue Portal</span>
+        </button>
+        <span id="breadcrumbSep" class="hidden text-slate-400">/</span>
+        <span id="breadcrumbRepo" class="hidden text-sm font-medium truncate"></span>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button id="ghStatusBtn" onclick="openModal('githubModal')" class="flex items-center gap-2 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">
+          <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
+          </svg>
+          <span id="ghStatusText">Connect GitHub</span>
+        </button>
+
+        <button onclick="toggleQueueDrawer(true)" class="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">
+          <svg class="w-4 h-4 text-amber-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h10"/>
+          </svg>
+          <span>Live Queue</span>
+          <span id="queueCountBadge" class="px-1.5 py-0.5 text-[11px] rounded bg-slate-200 dark:bg-[#30363d]">0</span>
+        </button>
+
+        <button onclick="openAddRepoModal()" class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4"/>
+          </svg>
+          <span>Add Repo</span>
+        </button>
+
+        <button onclick="toggleTheme()" title="Toggle Theme" class="p-1.5 rounded-md border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">
+          <svg id="themeIcon" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 py-6">
+    <!-- REPOS VIEW -->
+    <section id="reposView">
+      <div class="flex items-center justify-between mb-4">
+        <div>
+          <h1 class="text-lg font-semibold">Connected Repositories</h1>
+          <p class="text-xs text-slate-500 dark:text-[#8b949e]">Click a repository to inspect GitHub issues, permissions, and trigger AI fixes.</p>
+        </div>
+        <button onclick="loadRepos()" class="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-md border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+      <div id="reposGrid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"></div>
+    </section>
+
+    <!-- ISSUES VIEW -->
+    <section id="issuesView" class="hidden">
+      <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div class="flex items-center gap-2.5">
+          <button onclick="showReposView()" class="p-1.5 rounded-md border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/>
+            </svg>
+          </button>
+          <div>
+            <div class="flex items-center gap-2">
+              <h1 id="activeRepoTitle" class="text-base font-semibold"></h1>
+              <span id="activeRepoPermBadge" class="px-2 py-0.5 text-[11px] font-medium rounded border"></span>
+            </div>
+            <p id="activeRepoMeta" class="text-xs text-slate-500 dark:text-[#8b949e]"></p>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <button onclick="openRepoSettings(activeRepo.id)" class="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/>
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
+            </svg>
+            <span>Repo Restrictions</span>
+          </button>
+          <button id="syncRepoBtn" onclick="syncActiveRepo()" class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-blue-600 hover:bg-blue-700 text-white">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
+            </svg>
+            <span>Sync GitHub</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Filter Bar -->
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        <div class="inline-flex rounded-md border border-slate-300 dark:border-[#30363d] overflow-hidden text-xs">
+          <button onclick="setFilterTab('all')" data-tab="all" class="filter-tab px-3 py-1.5 font-medium">All Open</button>
+          <button onclick="setFilterTab('mine')" data-tab="mine" class="filter-tab px-3 py-1.5 font-medium border-l border-slate-300 dark:border-[#30363d]">Assigned to Me</button>
+          <button onclick="setFilterTab('queued')" data-tab="queued" class="filter-tab px-3 py-1.5 font-medium border-l border-slate-300 dark:border-[#30363d]">Queued / Active</button>
+          <button onclick="setFilterTab('paused')" data-tab="paused" class="filter-tab px-3 py-1.5 font-medium border-l border-slate-300 dark:border-[#30363d]">Paused / Cancelled</button>
+        </div>
+
+        <input id="issueSearch" oninput="renderIssues()" type="text" placeholder="Search issues by #number, title, or assignee..." class="flex-1 min-w-[200px] px-3 py-1.5 text-xs rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117] focus:outline-none focus:ring-1 focus:ring-blue-500" />
+
+        <select id="labelFilter" onchange="renderIssues()" class="px-2.5 py-1.5 text-xs rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#161b22]">
+          <option value="">All Labels</option>
+        </select>
+      </div>
+
+      <!-- GitHub-style Issues Table -->
+      <div class="rounded-md border border-slate-200 dark:border-[#30363d] bg-white dark:bg-[#161b22] overflow-hidden">
+        <div id="issuesListHeader" class="px-4 py-2.5 text-xs font-medium text-slate-500 dark:text-[#8b949e] bg-slate-100/70 dark:bg-[#161b22] border-b border-slate-200 dark:border-[#30363d] flex items-center justify-between">
+          <span id="issuesCountSummary">0 open issues</span>
+          <span>Auto-triggers assigned issues after debounce</span>
+        </div>
+        <div id="issuesList" class="divide-y divide-slate-200 dark:divide-[#30363d]"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- LIVE QUEUE DRAWER -->
+  <div id="queueDrawerBackdrop" onclick="toggleQueueDrawer(false)" class="hidden fixed inset-0 z-40 bg-black/50"></div>
+  <aside id="queueDrawer" class="hidden fixed top-0 right-0 z-50 w-full max-w-md h-full bg-white dark:bg-[#161b22] border-l border-slate-200 dark:border-[#30363d] flex flex-col">
+    <div class="px-4 h-14 border-b border-slate-200 dark:border-[#30363d] flex items-center justify-between">
+      <div class="flex items-center gap-2">
+        <h2 class="font-semibold text-sm">Live AI Queue</h2>
+        <span id="queueStatePill" class="px-2 py-0.5 text-[11px] rounded font-medium"></span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button id="toggleQueuePauseBtn" onclick="toggleQueuePause()" class="px-2.5 py-1 text-xs rounded-md border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]"></button>
+        <button onclick="toggleQueueDrawer(false)" class="p-1 rounded hover:bg-slate-100 dark:hover:bg-[#21262d]">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+    <div id="queueDrawerBody" class="flex-1 overflow-y-auto scroll-thin p-4 space-y-4"></div>
+  </aside>
+
+  <!-- ISSUE DETAIL DRAWER -->
+  <div id="issueDrawerBackdrop" onclick="closeIssueDrawer()" class="hidden fixed inset-0 z-40 bg-black/50"></div>
+  <aside id="issueDrawer" class="hidden fixed top-0 right-0 z-50 w-full max-w-2xl h-full bg-white dark:bg-[#161b22] border-l border-slate-200 dark:border-[#30363d] flex flex-col">
+    <div class="px-4 h-14 border-b border-slate-200 dark:border-[#30363d] flex items-center justify-between gap-2">
+      <div class="min-w-0">
+        <h2 id="detailTitle" class="font-semibold text-sm truncate"></h2>
+      </div>
+      <button onclick="closeIssueDrawer()" class="p-1 rounded hover:bg-slate-100 dark:hover:bg-[#21262d]">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div id="issueDrawerBody" class="flex-1 overflow-y-auto scroll-thin p-4 space-y-4"></div>
+  </aside>
+
+  <!-- CONNECT GITHUB MODAL -->
+  <div id="githubModal" class="hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+    <div class="w-full max-w-md rounded-md border border-slate-200 dark:border-[#30363d] bg-white dark:bg-[#161b22] p-5">
+      <h3 class="text-sm font-semibold mb-1">Connect GitHub Account</h3>
+      <p class="text-xs text-slate-500 dark:text-[#8b949e] mb-4">
+        Paste a GitHub Personal Access Token (Fine-Grained PAT). For office repos, you can keep this read-only or set a dedicated read-only token per repo.
+      </p>
+      <label class="block text-xs font-medium mb-1">GitHub PAT</label>
+      <input id="ghTokenInput" type="password" placeholder="github_pat_..." class="w-full px-3 py-2 text-xs rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117] mb-4" />
+      <div class="flex justify-end gap-2">
+        <button onclick="closeModal('githubModal')" class="px-3 py-1.5 text-xs rounded-md border border-slate-300 dark:border-[#30363d]">Cancel</button>
+        <button onclick="saveGitHubToken()" class="px-3 py-1.5 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white">Verify & Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADD / EDIT REPO MODAL -->
+  <div id="repoModal" class="hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
+    <div class="w-full max-w-lg rounded-md border border-slate-200 dark:border-[#30363d] bg-white dark:bg-[#161b22] p-5 my-8">
+      <h3 id="repoModalTitle" class="text-sm font-semibold mb-3">Add & Clone Repository</h3>
+      <input type="hidden" id="editRepoId" />
+
+      <div class="space-y-3 text-xs">
+        <div id="repoUrlGroup" class="space-y-2">
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <label class="font-medium">Select from Your GitHub Repos</label>
+              <button type="button" onclick="loadGhRepos(true)" class="text-[11px] text-blue-500 hover:underline">Reload list</button>
+            </div>
+            <input id="ghRepoFilter" oninput="renderGhRepoOptions()" type="text" placeholder="Filter your repos (e.g. hhrc, personal)..." class="w-full px-3 py-1.5 mb-1.5 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+            <select id="ghRepoSelect" onchange="onSelectGhRepo()" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]">
+              <option value="">-- Choose a repository or paste a link below --</option>
+            </select>
+          </div>
+          <div>
+            <label class="block font-medium mb-1">GitHub Repository Link (auto-filled or paste manually)</label>
+            <input id="fRepoUrl" type="text" placeholder="https://github.com/digitaltribe-dev/hhrc-migration" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium mb-1">Display Name (optional)</label>
+            <input id="fDisplayName" type="text" placeholder="HHRC Frontend" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+          </div>
+          <div>
+            <label class="block font-medium mb-1">Default Branch (blank = auto)</label>
+            <input id="fDefaultBranch" type="text" placeholder="master" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium mb-1">Git Commit Author Name</label>
+            <input id="fAuthorName" type="text" value="Muhammad Abrash" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+          </div>
+          <div>
+            <label class="block font-medium mb-1">Git Commit Author Email</label>
+            <input id="fAuthorEmail" type="email" value="muhammad.abrash@digitaltribe.dev" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium mb-1">Assignee GitHub Username</label>
+            <input id="fGhUser" type="text" value="Abrash-Official" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+          </div>
+          <div>
+            <label class="block font-medium mb-1">Assignment Debounce (sec)</label>
+            <input id="fDebounce" type="number" value="150" min="0" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+          </div>
+        </div>
+
+        <div>
+          <label class="block font-medium mb-1">Per-Repo Token Override (optional — leave blank to use default PAT)</label>
+          <input id="fTokenOverride" type="password" placeholder="Optional dedicated Read-Only or Repo-Scoped PAT" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+        </div>
+
+        <div>
+          <label class="block font-medium mb-1">Skip Auto-Trigger Labels (comma-separated)</label>
+          <input id="fSkipLabels" type="text" value="no-claude,already fixed,needs-human" class="w-full px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363d] bg-white dark:bg-[#0d1117]" />
+        </div>
+
+        <div class="p-3 rounded-md border border-slate-200 dark:border-[#30363d] bg-slate-50 dark:bg-[#0d1117] space-y-2">
+          <div class="font-semibold text-[11px] uppercase tracking-wider text-slate-500">AI Git Restrictions (Enforced in Phase 2)</div>
+          <label class="flex items-center gap-2 opacity-80">
+            <input type="checkbox" checked disabled class="rounded" />
+            <span>Hard-block add, commit, or push on <strong>master / main</strong> (always locked)</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input id="fAllowCommit" type="checkbox" checked class="rounded" />
+            <span>Allow local <strong>add & commit</strong> on new issue branches (authored only as you)</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input id="fAllowPush" type="checkbox" class="rounded" />
+            <span>Allow <strong>git push</strong> of issue branches to GitHub (keep OFF for office repo)</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input id="fAllowPr" type="checkbox" class="rounded" />
+            <span>Allow automatic <strong>Pull Request</strong> creation (keep OFF for office repo)</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input id="fAutoTrigger" type="checkbox" checked class="rounded" />
+            <span>Auto-queue open issues assigned to me</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="flex justify-end gap-2 mt-5">
+        <button onclick="closeModal('repoModal')" class="px-3 py-1.5 text-xs rounded-md border border-slate-300 dark:border-[#30363d]">Cancel</button>
+        <button onclick="submitRepoForm()" class="px-3 py-1.5 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white">Save Repository</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="hidden fixed bottom-4 right-4 z-50 px-3.5 py-2 text-xs font-medium rounded-md shadow-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"></div>
+
+  <script>
+    let ghInfo = { connected: false, username: 'Abrash-Official' };
+    let repos = [];
+    let activeRepo = null;
+    let activeIssues = [];
+    let filterTab = 'all';
+    let queueData = { paused: false, active: null, waiting: [] };
+    let ghReposCache = [];
+
+    function esc(str) {
+      return String(str ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+    }
+
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      setTimeout(() => el.classList.add('hidden'), 2800);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Request failed');
+      return data;
+    }
+
+    function initTheme() {
+      const saved = localStorage.getItem('theme') || 'dark';
+      document.documentElement.classList.toggle('dark', saved === 'dark');
+    }
+    function toggleTheme() {
+      const isDark = document.documentElement.classList.toggle('dark');
+      localStorage.setItem('theme', isDark ? 'dark' : 'light');
+    }
+
+    function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
+    function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
+
+    async function loadGitHubStatus() {
+      ghInfo = await api('/api/github/status');
+      const txt = document.getElementById('ghStatusText');
+      txt.textContent = ghInfo.connected ? ghInfo.username : 'Connect GitHub';
+    }
+
+    async function saveGitHubToken() {
+      const token = document.getElementById('ghTokenInput').value.trim();
+      if (!token) return toast('Enter a GitHub PAT');
+      try {
+        const res = await api('/api/github/connect', {
+          method: 'POST',
+          body: JSON.stringify({ token })
+        });
+        ghInfo = res;
+        ghReposCache = [];
+        document.getElementById('ghTokenInput').value = '';
+        closeModal('githubModal');
+        await loadGitHubStatus();
+        toast(`Connected as ${res.login}`);
+      } catch (e) { toast(e.message); }
+    }
+
+    function permBadge(repo) {
+      if (repo.allow_auto_pr) return { text: 'AUTO PR', cls: 'border-purple-500/40 text-purple-400 bg-purple-500/10' };
+      if (repo.allow_branch_push) return { text: 'PUSH ENABLED', cls: 'border-amber-500/40 text-amber-400 bg-amber-500/10' };
+      if (repo.allow_branch_commit) return { text: 'LOCAL COMMIT ONLY', cls: 'border-emerald-500/40 text-emerald-500 bg-emerald-500/10' };
+      return { text: 'READ ONLY', cls: 'border-slate-400/40 text-slate-400 bg-slate-500/10' };
+    }
+
+    async function loadRepos() {
+      const data = await api('/api/repos');
+      repos = data.repos;
+      renderRepos();
+      if (activeRepo) {
+        const fresh = repos.find(r => r.id === activeRepo.id);
+        if (fresh) {
+          activeRepo = fresh;
+          updateActiveRepoHeader();
+        }
+      }
+    }
+
+    function renderRepos() {
+      const grid = document.getElementById('reposGrid');
+      if (!repos.length) {
+        grid.innerHTML = `
+          <div class="col-span-full p-8 text-center rounded-md border border-dashed border-slate-300 dark:border-[#30363d]">
+            <p class="text-sm font-medium mb-1">No repositories connected yet</p>
+            <p class="text-xs text-slate-500 dark:text-[#8b949e] mb-4">Connect your GitHub PAT, then click Add Repo to clone and sync issues.</p>
+            <button onclick="openAddRepoModal()" class="px-3 py-1.5 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white">Add Your First Repo</button>
+          </div>`;
+        return;
+      }
+
+      grid.innerHTML = repos.map(r => {
+        const badge = permBadge(r);
+        const cloneBadge = r.clone_status === 'READY'
+          ? '<span class="text-emerald-500">Cloned</span>'
+          : r.clone_status === 'CLONING'
+            ? '<span class="text-amber-500">Cloning...</span>'
+            : `<span class="text-red-500" title="${esc(r.clone_error)}">Sync Error</span>`;
+        return `
+          <div class="rounded-md border border-slate-200 dark:border-[#30363d] bg-white dark:bg-[#161b22] p-4 flex flex-col justify-between gap-3 hover:border-blue-500/60 transition">
+            <div onclick="openRepo(${r.id})" class="cursor-pointer space-y-2">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <h2 class="font-semibold text-sm truncate">${esc(r.display_name)}</h2>
+                  <p class="text-xs text-slate-500 dark:text-[#8b949e] truncate">${esc(r.github_owner)}/${esc(r.github_repo)}</p>
+                </div>
+                <span class="shrink-0 px-2 py-0.5 text-[10px] font-semibold rounded border ${badge.cls}">${badge.text}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-[#8b949e] pt-1">
+                <span><strong>${r.open_issues_count}</strong> open</span>
+                <span><strong>${r.assigned_to_me_count}</strong> assigned to me</span>
+                <span><strong>${r.queued_count}</strong> queued</span>
+              </div>
+            </div>
+            <div class="pt-2.5 border-t border-slate-100 dark:border-[#30363d] flex items-center justify-between text-[11px] text-slate-500">
+              <div class="flex items-center gap-2">
+                ${cloneBadge}
+                <span>• ${esc(r.default_branch)}</span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button onclick="openRepoSettings(${r.id})" class="px-2 py-1 rounded border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">Settings</button>
+                <button onclick="syncRepoById(${r.id})" class="px-2 py-1 rounded border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">Sync</button>
+              </div>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function showReposView() {
+      activeRepo = null;
+      document.getElementById('reposView').classList.remove('hidden');
+      document.getElementById('issuesView').classList.add('hidden');
+      document.getElementById('breadcrumbSep').classList.add('hidden');
+      document.getElementById('breadcrumbRepo').classList.add('hidden');
+      loadRepos();
+    }
+
+    function updateActiveRepoHeader() {
+      const badge = permBadge(activeRepo);
+      document.getElementById('breadcrumbSep').classList.remove('hidden');
+      const bc = document.getElementById('breadcrumbRepo');
+      bc.classList.remove('hidden');
+      bc.textContent = `${activeRepo.github_owner}/${activeRepo.github_repo}`;
+      document.getElementById('activeRepoTitle').textContent = activeRepo.display_name;
+      const pb = document.getElementById('activeRepoPermBadge');
+      pb.textContent = badge.text;
+      pb.className = `px-2 py-0.5 text-[11px] font-medium rounded border ${badge.cls}`;
+      document.getElementById('activeRepoMeta').textContent =
+        `${activeRepo.github_owner}/${activeRepo.github_repo} • base: ${activeRepo.default_branch} • author: ${activeRepo.git_author_name} <${activeRepo.git_author_email}>`;
+    }
+
+    async function openRepo(repoId) {
+      const data = await api(`/api/repos/${repoId}/issues`);
+      activeRepo = data.repo;
+      activeIssues = data.issues;
+      document.getElementById('reposView').classList.add('hidden');
+      document.getElementById('issuesView').classList.remove('hidden');
+      updateActiveRepoHeader();
+      populateLabelFilter();
+      setFilterTab('all');
+    }
+
+    function populateLabelFilter() {
+      const set = new Set();
+      activeIssues.forEach(i => (i.labels || []).forEach(l => set.add(l.name)));
+      const sel = document.getElementById('labelFilter');
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">All Labels</option>' +
+        [...set].sort().map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+      sel.value = prev;
+    }
+
+    function setFilterTab(tab) {
+      filterTab = tab;
+      document.querySelectorAll('.filter-tab').forEach(btn => {
+        const active = btn.dataset.tab === tab;
+        btn.className = `filter-tab px-3 py-1.5 font-medium ${btn.dataset.tab !== 'all' ? 'border-l border-slate-300 dark:border-[#30363d]' : ''} ${
+          active ? 'bg-blue-600 text-white' : 'bg-white dark:bg-[#161b22] hover:bg-slate-100 dark:hover:bg-[#21262d]'
+        }`;
+      });
+      renderIssues();
+    }
+
+    function statusChip(wf) {
+      const map = {
+        OPEN: 'bg-slate-200 dark:bg-[#30363d] text-slate-700 dark:text-slate-300',
+        PENDING_DEBOUNCE: 'bg-amber-500/15 text-amber-500 border border-amber-500/30',
+        QUEUED: 'bg-blue-500/15 text-blue-400 border border-blue-500/30',
+        RUNNING: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30',
+        NEEDS_INPUT: 'bg-purple-500/15 text-purple-400 border border-purple-500/30',
+        READY_FOR_REVIEW: 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/40',
+        PAUSED: 'bg-yellow-500/15 text-yellow-500 border border-yellow-500/30',
+        CANCELLED: 'bg-red-500/15 text-red-400 border border-red-500/30',
+      };
+      const cls = map[wf] || map.OPEN;
+      return `<span class="px-2 py-0.5 text-[10px] font-semibold rounded ${cls}">${esc(wf.replaceAll('_', ' '))}</span>`;
+    }
+
+    function renderIssues() {
+      const q = document.getElementById('issueSearch').value.trim().toLowerCase();
+      const labelSel = document.getElementById('labelFilter').value;
+      const targetUser = (activeRepo.github_username || '').toLowerCase();
+
+      const filtered = activeIssues.filter(iss => {
+        const isMine = (iss.assignees || []).some(a => (a.login || '').toLowerCase() === targetUser);
+        if (filterTab === 'mine' && !isMine) return false;
+        if (filterTab === 'queued' && !['QUEUED', 'RUNNING', 'PENDING_DEBOUNCE'].includes(iss.workflow_status)) return false;
+        if (filterTab === 'paused' && !['PAUSED', 'CANCELLED'].includes(iss.workflow_status)) return false;
+        if (labelSel && !(iss.labels || []).some(l => l.name === labelSel)) return false;
+        if (q) {
+          const hay = `#${iss.issue_number} ${iss.title} ${(iss.assignees || []).map(a => a.login).join(' ')}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      document.getElementById('issuesCountSummary').textContent = `${filtered.length} of ${activeIssues.length} open issues`;
+      const list = document.getElementById('issuesList');
+      if (!filtered.length) {
+        list.innerHTML = '<div class="p-8 text-center text-xs text-slate-500 dark:text-[#8b949e]">No matching issues found.</div>';
+        return;
+      }
+
+      list.innerHTML = filtered.map(iss => {
+        const labelsHtml = (iss.labels || []).map(lb => {
+          const hex = lb.color || '6b7280';
+          return `<span class="px-2 py-0.5 text-[10px] font-medium rounded-full border" style="background:#${hex}22;border-color:#${hex}66;color:#${hex}">${esc(lb.name)}</span>`;
+        }).join('');
+
+        const assigneesHtml = (iss.assignees || []).length
+          ? iss.assignees.map(a => {
+              const mine = (a.login || '').toLowerCase() === targetUser;
+              return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] rounded ${mine ? 'bg-blue-500/15 text-blue-400 border border-blue-500/30' : 'bg-slate-100 dark:bg-[#21262d] text-slate-600 dark:text-slate-300'}">
+                ${a.avatar_url ? `<img src="${esc(a.avatar_url)}" class="w-3.5 h-3.5 rounded-full" />` : ''}
+                ${esc(a.login)}
+              </span>`;
+            }).join('')
+          : '<span class="text-[11px] text-slate-400">Unassigned</span>';
+
+        const wf = iss.workflow_status;
+        let actions = '';
+        if (wf === 'PAUSED' || wf === 'CANCELLED') {
+          actions = `<button onclick="issueAction(${iss.id}, 'resume')" class="px-2 py-1 text-[11px] font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white">Resume</button>`;
+        } else if (wf === 'QUEUED' || wf === 'PENDING_DEBOUNCE') {
+          actions = `
+            <button onclick="issueAction(${iss.id}, 'pause')" class="px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">Pause</button>
+            <button onclick="issueAction(${iss.id}, 'cancel')" class="px-2 py-1 text-[11px] rounded border border-red-500/40 text-red-400 hover:bg-red-500/10">Cancel</button>`;
+        } else {
+          actions = `
+            <button onclick="issueAction(${iss.id}, 'queue')" class="px-2.5 py-1 text-[11px] font-medium rounded bg-blue-600 hover:bg-blue-700 text-white">Queue AI</button>
+            <button onclick="issueAction(${iss.id}, 'pause')" class="px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-[#30363d] hover:bg-slate-100 dark:hover:bg-[#21262d]">Pause</button>`;
+        }
+
+        return `
+          <div class="px-4 py-3 hover:bg-slate-50 dark:hover:bg-[#1c2128] flex flex-wrap items-center justify-between gap-3">
+            <div onclick="openIssueDetail(${iss.id})" class="flex-1 min-w-[260px] cursor-pointer space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <svg class="w-4 h-4 text-emerald-500 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2" fill="currentColor"/>
+                </svg>
+                <span class="text-sm font-medium hover:text-blue-500">${esc(iss.title)}</span>
+                ${labelsHtml}
+              </div>
+              <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-[#8b949e] pl-6">
+                <span>#${iss.issue_number} opened by ${esc(iss.author_login)}</span>
+                <span>•</span>
+                <span>${iss.comments_count} comments</span>
+                <span>•</span>
+                ${statusChip(wf)}
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="flex items-center gap-1">${assigneesHtml}</div>
+              <div class="flex items-center gap-1.5">${actions}</div>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    async function issueAction(issueId, action) {
+      try {
+        const res = await api(`/api/issues/${issueId}/${action}`, { method: 'POST' });
+        queueData = res.queue;
+        renderQueue();
+        if (activeRepo) {
+          const idx = activeIssues.findIndex(i => i.id === issueId);
+          if (idx !== -1) activeIssues[idx] = res.issue;
+          renderIssues();
+        }
+        toast(`Issue updated: ${action}`);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function openIssueDetail(issueId) {
+      document.getElementById('issueDrawerBackdrop').classList.remove('hidden');
+      document.getElementById('issueDrawer').classList.remove('hidden');
+      document.getElementById('detailTitle').textContent = 'Loading...';
+      document.getElementById('issueDrawerBody').innerHTML = '<div class="text-xs text-slate-500">Fetching details & comments...</div>';
+
+      try {
+        const data = await api(`/api/issues/${issueId}`);
+        const iss = data.issue;
+        document.getElementById('detailTitle').textContent = `#${iss.issue_number} ${iss.title}`;
+        const commentsHtml = data.comments.length
+          ? data.comments.map(c => `
+              <div class="rounded-md border border-slate-200 dark:border-[#30363d] p-3">
+                <div class="text-xs font-semibold mb-1.5">${esc(c.author)} <span class="font-normal text-slate-500">• ${esc(c.created_at.slice(0, 10))}</span></div>
+                <pre class="text-xs whitespace-pre-wrap font-sans leading-relaxed">${esc(c.body)}</pre>
+              </div>`).join('')
+          : '<p class="text-xs text-slate-500">No comments on GitHub.</p>';
+
+        document.getElementById('issueDrawerBody').innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              ${statusChip(iss.workflow_status)}
+              <a href="${esc(iss.url)}" target="_blank" class="text-xs text-blue-500 hover:underline">Open on GitHub</a>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button onclick="issueAction(${iss.id}, 'queue')" class="px-2.5 py-1 text-xs font-medium rounded bg-blue-600 hover:bg-blue-700 text-white">Queue AI</button>
+              <button onclick="issueAction(${iss.id}, 'pause')" class="px-2.5 py-1 text-xs rounded border border-slate-300 dark:border-[#30363d]">Pause</button>
+              <button onclick="issueAction(${iss.id}, 'cancel')" class="px-2.5 py-1 text-xs rounded border border-red-500/40 text-red-400">Cancel</button>
+              <button onclick="issueAction(${iss.id}, 'resume')" class="px-2.5 py-1 text-xs rounded border border-emerald-500/40 text-emerald-500">Resume</button>
+            </div>
+          </div>
+
+          <div class="rounded-md border border-slate-200 dark:border-[#30363d] p-3 bg-slate-50 dark:bg-[#0d1117]">
+            <div class="text-xs font-semibold mb-1.5">Description</div>
+            <pre class="text-xs whitespace-pre-wrap font-sans leading-relaxed">${esc(iss.body_text || 'No description provided.')}</pre>
+          </div>
+
+          <div class="space-y-2">
+            <div class="text-xs font-semibold">GitHub Comments (${data.comments.length})</div>
+            ${commentsHtml}
+          </div>`;
+      } catch (e) {
+        document.getElementById('issueDrawerBody').innerHTML = `<div class="text-xs text-red-500">${esc(e.message)}</div>`;
+      }
+    }
+
+    function closeIssueDrawer() {
+      document.getElementById('issueDrawerBackdrop').classList.add('hidden');
+      document.getElementById('issueDrawer').classList.add('hidden');
+    }
+
+    async function loadGhRepos(force = false) {
+      const sel = document.getElementById('ghRepoSelect');
+      if (!ghInfo.connected) {
+        sel.innerHTML = '<option value="">Connect GitHub first to load repos</option>';
+        return;
+      }
+      if (!force && ghReposCache.length) {
+        renderGhRepoOptions();
+        return;
+      }
+      sel.innerHTML = '<option value="">Loading repositories from GitHub...</option>';
+      try {
+        const data = await api('/api/github/repos');
+        ghReposCache = data.repos || [];
+        renderGhRepoOptions();
+      } catch (e) {
+        sel.innerHTML = '<option value="">Could not load repos — paste link manually below</option>';
+      }
+    }
+
+    function renderGhRepoOptions() {
+      const sel = document.getElementById('ghRepoSelect');
+      const q = (document.getElementById('ghRepoFilter').value || '').trim().toLowerCase();
+      const filtered = ghReposCache.filter(r => r.full_name.toLowerCase().includes(q));
+      sel.innerHTML = '<option value="">-- Choose a repository or paste a link below --</option>' +
+        filtered.map(r => `<option value="${esc(r.html_url)}">${esc(r.full_name)} ${r.private ? '(Private)' : '(Public)'}</option>`).join('');
+    }
+
+    function onSelectGhRepo() {
+      const url = document.getElementById('ghRepoSelect').value;
+      if (!url) return;
+      const found = ghReposCache.find(r => r.html_url === url);
+      if (!found) return;
+      document.getElementById('fRepoUrl').value = found.html_url;
+      document.getElementById('fDisplayName').value = found.name;
+      document.getElementById('fDefaultBranch').value = found.default_branch || '';
+    }
+
+    function openAddRepoModal() {
+      document.getElementById('repoModalTitle').textContent = 'Add & Clone Repository';
+      document.getElementById('editRepoId').value = '';
+      document.getElementById('repoUrlGroup').classList.remove('hidden');
+      document.getElementById('ghRepoFilter').value = '';
+      document.getElementById('fRepoUrl').value = '';
+      document.getElementById('fDisplayName').value = '';
+      document.getElementById('fDefaultBranch').value = '';
+      document.getElementById('fAuthorName').value = 'Muhammad Abrash';
+      document.getElementById('fAuthorEmail').value = 'muhammad.abrash@digitaltribe.dev';
+      document.getElementById('fGhUser').value = ghInfo.username || 'Abrash-Official';
+      document.getElementById('fDebounce').value = 150;
+      document.getElementById('fTokenOverride').value = '';
+      document.getElementById('fSkipLabels').value = 'no-claude,already fixed,needs-human';
+      document.getElementById('fAllowCommit').checked = true;
+      document.getElementById('fAllowPush').checked = false;
+      document.getElementById('fAllowPr').checked = false;
+      document.getElementById('fAutoTrigger').checked = true;
+      loadGhRepos();
+      openModal('repoModal');
+    }
+
+    function openRepoSettings(repoId) {
+      const r = repos.find(x => x.id === repoId);
+      if (!r) return;
+      document.getElementById('repoModalTitle').textContent = `Restrictions & Settings — ${r.display_name}`;
+      document.getElementById('editRepoId').value = r.id;
+      document.getElementById('repoUrlGroup').classList.add('hidden');
+      document.getElementById('fDisplayName').value = r.display_name;
+      document.getElementById('fDefaultBranch').value = r.default_branch;
+      document.getElementById('fAuthorName').value = r.git_author_name;
+      document.getElementById('fAuthorEmail').value = r.git_author_email;
+      document.getElementById('fGhUser').value = r.github_username;
+      document.getElementById('fDebounce').value = r.debounce_seconds;
+      document.getElementById('fTokenOverride').value = '';
+      document.getElementById('fSkipLabels').value = r.skip_labels;
+      document.getElementById('fAllowCommit').checked = Boolean(r.allow_branch_commit);
+      document.getElementById('fAllowPush').checked = Boolean(r.allow_branch_push);
+      document.getElementById('fAllowPr').checked = Boolean(r.allow_auto_pr);
+      document.getElementById('fAutoTrigger').checked = Boolean(r.auto_trigger_assigned);
+      openModal('repoModal');
+    }
+
+    async function submitRepoForm() {
+      const editId = document.getElementById('editRepoId').value;
+      const body = {
+        display_name: document.getElementById('fDisplayName').value.trim(),
+        default_branch: document.getElementById('fDefaultBranch').value.trim(),
+        git_author_name: document.getElementById('fAuthorName').value.trim(),
+        git_author_email: document.getElementById('fAuthorEmail').value.trim(),
+        github_username: document.getElementById('fGhUser').value.trim(),
+        debounce_seconds: parseInt(document.getElementById('fDebounce').value || '150', 10),
+        token_override: document.getElementById('fTokenOverride').value.trim(),
+        skip_labels: document.getElementById('fSkipLabels').value.trim(),
+        allow_branch_commit: document.getElementById('fAllowCommit').checked,
+        allow_branch_push: document.getElementById('fAllowPush').checked,
+        allow_auto_pr: document.getElementById('fAllowPr').checked,
+        auto_trigger_assigned: document.getElementById('fAutoTrigger').checked,
+      };
+      try {
+        if (editId) {
+          await api(`/api/repos/${editId}`, { method: 'PATCH', body: JSON.stringify(body) });
+          toast('Repo settings saved');
+        } else {
+          body.repo_url = document.getElementById('fRepoUrl').value.trim();
+          await api('/api/repos', { method: 'POST', body: JSON.stringify(body) });
+          toast('Cloning repo & syncing issues...');
+        }
+        closeModal('repoModal');
+        await loadRepos();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function syncRepoById(repoId) {
+      toast('Syncing from GitHub...');
+      try {
+        const res = await api(`/api/repos/${repoId}/sync`, { method: 'POST' });
+        toast(`Synced ${res.stats.synced} open issues, ${res.stats.commits_indexed} new commits`);
+        await loadRepos();
+        await loadQueue();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function syncActiveRepo() {
+      if (!activeRepo) return;
+      await syncRepoById(activeRepo.id);
+      await openRepo(activeRepo.id);
+    }
+
+    function toggleQueueDrawer(show) {
+      document.getElementById('queueDrawerBackdrop').classList.toggle('hidden', !show);
+      document.getElementById('queueDrawer').classList.toggle('hidden', !show);
+      if (show) loadQueue();
+    }
+
+    async function loadQueue() {
+      queueData = await api('/api/queue');
+      renderQueue();
+    }
+
+    function renderQueue() {
+      const total = (queueData.active ? 1 : 0) + queueData.waiting.length;
+      document.getElementById('queueCountBadge').textContent = total;
+      const pill = document.getElementById('queueStatePill');
+      pill.textContent = queueData.paused ? 'PAUSED' : 'LIVE';
+      pill.className = queueData.paused
+        ? 'px-2 py-0.5 text-[11px] rounded font-medium bg-amber-500/20 text-amber-500'
+        : 'px-2 py-0.5 text-[11px] rounded font-medium bg-emerald-500/20 text-emerald-500';
+      document.getElementById('toggleQueuePauseBtn').textContent = queueData.paused ? 'Resume Queue' : 'Pause Queue';
+
+      const body = document.getElementById('queueDrawerBody');
+      const activeHtml = queueData.active
+        ? `<div class="p-3 rounded-md border border-emerald-500/40 bg-emerald-500/10">
+             <div class="text-[11px] font-semibold text-emerald-400 uppercase mb-1">Currently Running</div>
+             <div class="text-xs font-medium">${esc(queueData.active.repo_name)} #${queueData.active.issue_number}</div>
+             <div class="text-xs text-slate-500 dark:text-[#8b949e] truncate">${esc(queueData.active.issue_title)}</div>
+           </div>`
+        : `<div class="p-3 rounded-md border border-slate-200 dark:border-[#30363d] text-xs text-slate-500">Worker idle — Phase 2 Claude worker will execute queued jobs here one by one.</div>`;
+
+      const waitingHtml = queueData.waiting.length
+        ? queueData.waiting.map((q, idx) => `
+            <div class="p-3 rounded-md border border-slate-200 dark:border-[#30363d] bg-slate-50 dark:bg-[#0d1117] flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5 text-xs font-medium">
+                  <span class="px-1.5 py-0.5 text-[10px] rounded ${q.priority === 1 ? 'bg-amber-500/20 text-amber-400' : 'bg-slate-200 dark:bg-[#30363d]'}">P${q.priority}</span>
+                  <span class="truncate">${esc(q.repo_name)} #${q.issue_number}</span>
+                </div>
+                <div class="text-[11px] text-slate-500 dark:text-[#8b949e] truncate mt-0.5">${esc(q.issue_title)}</div>
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                ${idx > 0 ? `<button onclick="moveQueue(${idx}, -1)" title="Move Up" class="p-1 rounded border border-slate-300 dark:border-[#30363d] text-xs">Up</button>` : ''}
+                ${idx < queueData.waiting.length - 1 ? `<button onclick="moveQueue(${idx}, 1)" title="Move Down" class="p-1 rounded border border-slate-300 dark:border-[#30363d] text-xs">Dn</button>` : ''}
+                ${q.priority !== 1 ? `<button onclick="bumpPriority(${q.id})" title="Priority 1" class="px-1.5 py-1 rounded border border-amber-500/40 text-amber-400 text-[11px]">P1</button>` : ''}
+                <button onclick="removeQueue(${q.id})" class="px-1.5 py-1 rounded border border-red-500/40 text-red-400 text-[11px]">X</button>
+              </div>
+            </div>`).join('')
+        : '<p class="text-xs text-slate-500">Queue is empty.</p>';
+
+      body.innerHTML = `${activeHtml}<div class="space-y-2"><div class="text-xs font-semibold">Up Next (${queueData.waiting.length})</div>${waitingHtml}</div>`;
+    }
+
+    async function toggleQueuePause() {
+      queueData = await api('/api/queue/toggle-pause', { method: 'POST' });
+      renderQueue();
+    }
+
+    async function moveQueue(index, delta) {
+      const ids = queueData.waiting.map(x => x.id);
+      const target = index + delta;
+      [ids[index], ids[target]] = [ids[target], ids[index]];
+      queueData = await api('/api/queue/reorder', { method: 'POST', body: JSON.stringify({ ordered_ids: ids }) });
+      renderQueue();
+    }
+
+    async function bumpPriority(queueId) {
+      queueData = await api(`/api/queue/${queueId}/priority`, { method: 'POST', body: JSON.stringify({ priority: 1 }) });
+      renderQueue();
+    }
+
+    async function removeQueue(queueId) {
+      queueData = await api(`/api/queue/${queueId}`, { method: 'DELETE' });
+      renderQueue();
+      if (activeRepo) openRepo(activeRepo.id);
+    }
+
+    (async function boot() {
+      initTheme();
+      try {
+        await loadGitHubStatus();
+        await loadRepos();
+        await loadQueue();
+      } catch (e) {
+        toast(e.message);
+      }
+      setInterval(() => {
+        loadQueue().catch(() => {});
+        if (!activeRepo) loadRepos().catch(() => {});
+      }, 15000);
+    })();
+  </script>
+</body>
+</html>
