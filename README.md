@@ -153,7 +153,7 @@ netlify dev
 
 Then open the URL that Netlify CLI prints, usually `http://localhost:8888`.
 
-> **Note:** `index.html` loads `https://admin-portal-u.netlify.app/guard.js`, an external access guard for the hosted deployment. Remove that `<script>` tag if you fork this project.
+> **Note:** `index.html` loads `https://admin-portal-u.netlify.app/guard.js`, an external access guard for the hosted deployment. The page restyles its sign-in screen and adds a show/hide password button to it (`enhanceGuardOverlay()` in `index.html`) without changing its login logic. Remove that `<script>` tag if you fork this project.
 
 ## Configuration
 
