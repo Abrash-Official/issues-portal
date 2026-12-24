@@ -48,6 +48,23 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+VALID_AI_PROVIDERS = {"claude", "gemini"}
+
+
+def normalize_ai_provider(value: str | None, allow_empty: bool = True) -> str:
+    """'' means "inherit" (repo -> global default, job -> repo/global)."""
+    v = (value or "").strip().lower()
+    if v in VALID_AI_PROVIDERS or (allow_empty and v == ""):
+        return v
+    raise ValueError("ai_provider must be 'claude', 'gemini' or empty")
+
+
 def init_db() -> None:
     conn = get_conn()
     try:
@@ -77,6 +94,7 @@ def init_db() -> None:
                 auto_trigger_assigned INTEGER NOT NULL DEFAULT 1,
                 debounce_seconds      INTEGER NOT NULL DEFAULT 150,
                 skip_labels           TEXT NOT NULL DEFAULT 'no-claude,already fixed,needs-human',
+                ai_provider           TEXT DEFAULT '',
                 clone_status          TEXT NOT NULL DEFAULT 'CLONING',
                 clone_error           TEXT,
                 last_commit_sha       TEXT,
@@ -129,6 +147,7 @@ def init_db() -> None:
                 is_manual    INTEGER NOT NULL DEFAULT 0,
                 user_prompt  TEXT,
                 reset_target TEXT,
+                ai_provider  TEXT DEFAULT '',
                 status       TEXT NOT NULL DEFAULT 'WAITING',
                 created_at   TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -144,6 +163,23 @@ def init_db() -> None:
                 created_at   TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS ai_runs (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                issue_row_id  INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+                repo_id       INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                provider      TEXT NOT NULL,
+                status        TEXT NOT NULL DEFAULT 'RUNNING',
+                branch_name   TEXT,
+                logs          TEXT NOT NULL DEFAULT '',
+                diff_text     TEXT,
+                summary_text  TEXT,
+                started_at    TEXT NOT NULL DEFAULT (datetime('now')),
+                finished_at   TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ai_runs_issue
+                ON ai_runs (issue_row_id, id DESC);
+
             CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
                 repo_id UNINDEXED,
                 ref_type,
@@ -155,9 +191,9 @@ def init_db() -> None:
             """
         )
         # Migrations for databases created before a column existed.
-        issue_cols = {r["name"] for r in conn.execute("PRAGMA table_info(issues)").fetchall()}
-        if "linked_prs_json" not in issue_cols:
-            conn.execute("ALTER TABLE issues ADD COLUMN linked_prs_json TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "issues", "linked_prs_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "repos", "ai_provider", "TEXT DEFAULT ''")
+        _ensure_column(conn, "job_queue", "ai_provider", "TEXT DEFAULT ''")
         conn.commit()
     finally:
         conn.close()
@@ -182,7 +218,9 @@ def data_fingerprint() -> str:
             "SELECT id, display_name, clone_status, clone_error, last_commit_sha, enabled, "
             "default_branch, allow_branch_commit, allow_branch_push, allow_auto_pr, "
             "auto_trigger_assigned, github_username FROM repos ORDER BY id",
-            "SELECT key, value FROM settings WHERE key IN ('queue_paused', 'github_username') ORDER BY key",
+            "SELECT key, value FROM settings WHERE key IN ('queue_paused', 'github_username', "
+            "'default_ai_provider', 'claude_model_name', 'gemini_model_name') ORDER BY key",
+            "SELECT id, status, length(logs), finished_at FROM ai_runs ORDER BY id DESC LIMIT 50",
         ):
             for row in conn.execute(sql):
                 h.update(repr(tuple(row)).encode())
@@ -278,8 +316,8 @@ def create_repo(data: dict) -> dict:
                 default_branch, local_path, token_override, git_author_name,
                 git_author_email, github_username, allow_branch_commit,
                 allow_branch_push, allow_auto_pr, auto_trigger_assigned,
-                debounce_seconds, skip_labels, clone_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CLONING')
+                debounce_seconds, skip_labels, ai_provider, clone_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CLONING')
             """,
             (
                 data["slug"],
@@ -299,6 +337,7 @@ def create_repo(data: dict) -> dict:
                 int(bool(data.get("auto_trigger_assigned", True))),
                 int(data.get("debounce_seconds", 150)),
                 data.get("skip_labels", "no-claude,already fixed,needs-human"),
+                data.get("ai_provider", "") or "",
             ),
         )
         conn.commit()
@@ -321,6 +360,7 @@ def update_repo(repo_id: int, fields: dict) -> dict | None:
         "auto_trigger_assigned",
         "debounce_seconds",
         "skip_labels",
+        "ai_provider",
         "clone_status",
         "clone_error",
         "last_commit_sha",
@@ -366,6 +406,7 @@ def enqueue_issue(
     is_manual: bool = False,
     user_prompt: str | None = None,
     conn: sqlite3.Connection | None = None,
+    ai_provider: str | None = None,
 ) -> int:
     own = conn is None
     if own:
@@ -389,14 +430,22 @@ def enqueue_issue(
             (issue_row_id,),
         ).fetchone()
         if existing:
+            if ai_provider is not None:
+                # Re-queueing with a different model just changes the waiting job's model.
+                conn.execute(
+                    "UPDATE job_queue SET ai_provider = ? WHERE id = ? AND status = 'WAITING'",
+                    (ai_provider, existing["id"]),
+                )
+                if own:
+                    conn.commit()
             return int(existing["id"])
         pos = _next_queue_position(conn)
         cur = conn.execute(
             """
-            INSERT INTO job_queue (repo_id, issue_row_id, job_type, priority, position, is_manual, user_prompt, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'WAITING')
+            INSERT INTO job_queue (repo_id, issue_row_id, job_type, priority, position, is_manual, user_prompt, ai_provider, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'WAITING')
             """,
-            (repo_id, issue_row_id, job_type, priority, pos, int(is_manual), user_prompt),
+            (repo_id, issue_row_id, job_type, priority, pos, int(is_manual), user_prompt, ai_provider or ""),
         )
         conn.execute(
             "UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?",
@@ -737,7 +786,7 @@ def get_issue(issue_row_id: int) -> dict | None:
         conn.close()
 
 
-def set_issue_workflow(issue_row_id: int, action: str) -> dict | None:
+def set_issue_workflow(issue_row_id: int, action: str, ai_provider: str | None = None) -> dict | None:
     conn = get_conn()
     try:
         row = conn.execute(
@@ -799,6 +848,7 @@ def set_issue_workflow(issue_row_id: int, action: str) -> dict | None:
                 priority=2,
                 is_manual=True,
                 conn=conn,
+                ai_provider=ai_provider,
             )
         conn.commit()
         return get_issue(issue_row_id)
@@ -872,5 +922,150 @@ def remove_queue_item(queue_id: int) -> None:
                 (utc_now(), row["issue_row_id"]),
             )
             conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# AI runs (Phase 2 worker)
+# ---------------------------------------------------------------------------
+
+MAX_RUN_LOG_CHARS = 200_000  # keep the newest part of very chatty runs
+
+
+def create_ai_run(issue_id: int, repo_id: int, provider: str) -> int:
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO ai_runs (issue_row_id, repo_id, provider, status, started_at) "
+            "VALUES (?, ?, ?, 'RUNNING', ?)",
+            (issue_id, repo_id, provider, utc_now()),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def append_ai_run_log(run_id: int, line: str) -> None:
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE ai_runs SET logs = substr(logs || ? || char(10), -?) WHERE id = ?",
+            (line, MAX_RUN_LOG_CHARS, run_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def finish_ai_run(
+    run_id: int, status: str, branch_name: str, diff_text: str, summary_text: str
+) -> None:
+    """Close a run and copy the useful bits onto the issue for the dashboard."""
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE ai_runs SET status = ?, branch_name = ?, diff_text = ?, summary_text = ?, "
+            "finished_at = ? WHERE id = ?",
+            (status, branch_name or None, diff_text or "", summary_text or "", utc_now(), run_id),
+        )
+        row = conn.execute("SELECT issue_row_id FROM ai_runs WHERE id = ?", (run_id,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE issues SET branch_name = COALESCE(?, branch_name), ai_summary = ?, "
+                "ai_question = ?, updated_at = ? WHERE id = ?",
+                (
+                    branch_name or None,
+                    summary_text or "",
+                    (summary_text or "") if status == "NEEDS_INPUT" else None,
+                    utc_now(),
+                    row["issue_row_id"],
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def mark_queue_active(job_id: int, issue_id: int) -> None:
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE job_queue SET status = 'ACTIVE' WHERE id = ?", (job_id,))
+        conn.execute(
+            "UPDATE issues SET workflow_status = 'RUNNING', updated_at = ? WHERE id = ?",
+            (utc_now(), issue_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def finish_queue_job(job_id: int, issue_id: int, issue_status: str) -> None:
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE job_queue SET status = 'DONE' WHERE id = ?", (job_id,))
+        conn.execute(
+            "UPDATE issues SET workflow_status = ?, updated_at = ? WHERE id = ?",
+            (issue_status, utc_now(), issue_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def skip_queue_job(job_id: int, issue_id: int, issue_status: str) -> None:
+    """Drop a waiting job without running it (e.g. a PR was linked meanwhile)."""
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE job_queue SET status = 'CANCELLED' WHERE id = ?", (job_id,))
+        conn.execute(
+            "UPDATE issues SET workflow_status = ?, first_assigned_at = NULL, updated_at = ? "
+            "WHERE id = ?",
+            (issue_status, utc_now(), issue_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def recover_interrupted_jobs() -> int:
+    """After a restart (e.g. an auto-deploy) nothing is really running any more.
+
+    ACTIVE jobs go back to the front of the queue and their runs are marked
+    INTERRUPTED; otherwise the worker would wait forever on a job that is gone.
+    """
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT id, issue_row_id FROM job_queue WHERE status = 'ACTIVE'").fetchall()
+        for r in rows:
+            conn.execute(
+                "UPDATE job_queue SET status = 'WAITING', priority = 1, position = 0 WHERE id = ?",
+                (r["id"],),
+            )
+            conn.execute(
+                "UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?",
+                (utc_now(), r["issue_row_id"]),
+            )
+        conn.execute(
+            "UPDATE ai_runs SET status = 'INTERRUPTED', finished_at = ?, "
+            "logs = logs || 'Interrupted: the server restarted. The job was put back in the queue.' || char(10) "
+            "WHERE status = 'RUNNING'",
+            (utc_now(),),
+        )
+        conn.commit()
+        return len(rows)
+    finally:
+        conn.close()
+
+
+def get_latest_ai_run(issue_id: int) -> dict | None:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM ai_runs WHERE issue_row_id = ? ORDER BY id DESC LIMIT 1",
+            (issue_id,),
+        ).fetchone()
+        return dict(row) if row else None
     finally:
         conn.close()

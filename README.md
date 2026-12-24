@@ -43,6 +43,7 @@
   - Allow automatic pull request creation.
   - Use a per-repo token override, for example a read-only token for office repositories.
 - **Commit history indexing.** New commits on the default branch are indexed into an SQLite FTS5 table, which gives the agent searchable project history (for spotting duplicates or issues that are already fixed).
+- **AI worker:** queued issues are fixed one at a time by the Claude CLI (`claude`) or Gemini through the Antigravity CLI (`agy`), on a `fix/issue-<n>` branch. Logs, a summary and the git diff appear live in the issue panel. See [AI worker](#ai-worker).
 - **Live updates:** changes made on GitHub (new issues, edits, comments, labels, assignees, closes, linked PRs) show up on the dashboard within a few seconds, without pressing Sync. A **Live** indicator in the header shows the connection state. See [Live sync](#live-sync).
 - **Responsive UI** with light and dark themes. It works on phones, tablets and desktops.
 
@@ -82,6 +83,9 @@ issues-portal/
 │   ├── main.py                # FastAPI app, routes, API-key middleware, background poller
 │   ├── db.py                  # SQLite schema, queue logic, issue sync and debounce rules
 │   ├── github_service.py      # GitHub REST calls, clone/fetch, commit extraction
+│   ├── worker.py              # IssueWorker: takes queued jobs and runs them one at a time
+│   ├── ai_runner.py           # Builds the prompt and runs the claude / agy CLI
+│   ├── git_ops.py             # Issue branches, diff, commit and push (main/master always blocked)
 │   └── .env.example
 ├── frontend/
 │   ├── index.html             # Entire UI (Tailwind CDN + Lucide icons)
@@ -136,6 +140,21 @@ GitHub ──(every 2 s: 1 conditional request per repo)──▶ backend ──
 2. **Page → backend.** While the tab is visible, the page calls `GET /api/changes` every 2 seconds. It returns a short hash of everything the dashboard shows, and the page reloads its data only when that hash changes, keeping your filters, search and scroll position. Polling pauses while the tab is hidden and backs off (up to 30 s) if the server is unreachable.
 
 **Cost note:** every page poll goes through the Netlify proxy function. One tab kept open and visible for 8 hours makes about 14,400 requests a day. On Netlify's Free plan that uses a noticeable share of the monthly credits, so raise `LIVE_POLL_MS` (for example to `5000`) if you run low.
+
+## AI worker
+
+`IssueWorker` starts with the backend. Every 6 seconds it picks the next waiting job, unless the queue is paused or a job is already running:
+
+1. **Pre-checks.** It skips jobs whose repo isn't `READY` or is disabled, so one broken repo doesn't block the rest. If the issue has gained a linked PR since it was queued, the job is dropped and the issue becomes `PR_LINKED`.
+2. **Model choice.** The per-task model (picked next to **Queue AI**) wins, then the repo's **Default AI model**, then the global default from **AI Models** (Claude unless changed). Optional model names and the AI rules are also set in **AI Models**.
+3. **Branch.** It fetches `origin/<default>` with the repo token and creates `fix/issue-<n>` from it. Work on `main` / `master` is always refused.
+4. **AI run.** It runs the CLI in the clone (8-minute timeout) and streams the output into the run log.
+5. **Commit and push.** It commits as the repo's Git author if *Allow local add & commit* is on; otherwise the changes are thrown away after the diff is saved. It pushes only if *Allow git push* is on.
+6. **Result.** The issue becomes `READY_FOR_REVIEW`, or `NEEDS_INPUT` when the AI asked a question or changed nothing. Runs that crash are recorded as `FAILED`.
+
+While a run is working, the worker holds a per-repo git lock, so the 2-minute `git fetch` skips that repo instead of interfering. Issue syncing stays live. If the server restarts mid-run (for example after an auto-deploy), the job goes back to the front of the queue and its run is marked `INTERRUPTED`.
+
+The CLIs must be installed and logged in on the VPS, for the same user that runs uvicorn. **AI Models** shows whether each one was found. No `.env` changes are needed.
 
 ## Getting started (local)
 
@@ -239,6 +258,8 @@ All routes are prefixed with `/api` and require `x-api-key` when `API_SECRET` is
 | Method   | Path                                   | Description                                              |
 | -------- | -------------------------------------- | -------------------------------------------------------- |
 | `GET`    | `/changes`                             | `{ version }`: a hash that changes whenever dashboard data changes |
+| `GET`    | `/ai/status`                           | CLI status (`claude`, `agy`), default provider, model names, AI rules |
+| `POST`   | `/ai/config`                           | `{ default_ai_provider, claude_model_name?, gemini_model_name?, ai_rules? }` |
 | `GET`    | `/github/status`                       | Connection status, username, avatar                      |
 | `POST`   | `/github/connect`                      | `{ token }`: verify and store the default PAT            |
 | `GET`    | `/github/repos`                        | Repositories the PAT can access                          |
@@ -248,8 +269,8 @@ All routes are prefixed with `/api` and require `x-api-key` when `API_SECRET` is
 | `POST`   | `/repos/{id}/sync`                     | Fetch, index commits and sync issues now                 |
 | `DELETE` | `/repos/{id}?delete_files=true`        | Remove a repo (optionally delete the clone)              |
 | `GET`    | `/repos/{id}/issues?include_closed=`   | Issues for a repo                                        |
-| `GET`    | `/issues/{id}`                         | Issue detail plus live GitHub comments                   |
-| `POST`   | `/issues/{id}/{action}`                | `action` is one of `queue`, `pause`, `cancel`, `resume`  |
+| `GET`    | `/issues/{id}?comments=`               | Issue detail, GitHub comments (unless `comments=false`) and the latest `ai_run` |
+| `POST`   | `/issues/{id}/{action}`                | `action` is one of `queue`, `pause`, `cancel`, `resume`; `queue` accepts `{ ai_provider }` |
 | `GET`    | `/queue`                               | `{ paused, active, waiting[] }`                          |
 | `POST`   | `/queue/toggle-pause`                  | Pause or resume the whole queue                          |
 | `POST`   | `/queue/reorder`                       | `{ ordered_ids: [] }`                                    |
@@ -265,6 +286,8 @@ SQLite (`backend/bot.db`, WAL mode):
 - `issues`: mirrored GitHub issues plus workflow fields (branch, AI summary, PR URL, changed files…).
 - `job_queue`: AI jobs with status `WAITING`, `ACTIVE`, `PAUSED` or `CANCELLED`, plus priority and position.
 - `issue_messages`: conversation log between the agent and a human.
+- `ai_runs`: one row per AI attempt: provider, status, branch, streamed logs (newest 200 KB), diff and summary.
+- `repos.ai_provider` / `job_queue.ai_provider`: per-repo and per-task model override (`''` means inherit).
 - `history_fts`: an FTS5 index of commit subjects, bodies and changed files.
 
 ## Security notes
@@ -276,7 +299,8 @@ SQLite (`backend/bot.db`, WAL mode):
 
 ## Roadmap
 
-- **Phase 2, AI worker:** take `WAITING` jobs from the queue (re-checking for a linked PR just before it starts, so a PR opened since the last sync is also respected), run the coding agent on an issue branch inside the cloned repo, enforce the per-repo Git permissions, and write results back (`ai_summary`, `changed_files`, `pr_url`, `NEEDS_INPUT` questions).
+- Automatic pull request creation (the *Allow automatic pull request* switch is stored but not acted on yet).
+- Answering a `NEEDS_INPUT` question from the dashboard and resuming the same run.
 - A `requirements.txt` for the backend.
 - Encryption at rest for stored tokens.
 

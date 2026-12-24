@@ -1,0 +1,154 @@
+import base64
+import os
+import subprocess
+from pathlib import Path
+
+PROTECTED_BRANCHES = {"main", "master"}
+
+
+def _auth_args(token: str) -> list[str]:
+    """Send the token as an HTTP header (same as github_service) instead of putting
+    it in the remote URL, so it never lands in .git/config, logs or error text."""
+    if not token:
+        return []
+    b64 = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return ["-c", f"http.extraheader=AUTHORIZATION: basic {b64}"]
+
+
+def _redact(text: str, token: str) -> str:
+    if not token:
+        return text
+    b64 = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return text.replace(token, "***").replace(b64, "***")
+
+
+def _run_git(repo_path: str, args: list[str], env: dict | None = None) -> tuple[int, str, str]:
+    merged_env = os.environ.copy()
+    merged_env["GIT_TERMINAL_PROMPT"] = "0"
+    if env:
+        merged_env.update(env)
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo_path,
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def get_current_branch(repo_path: str) -> str:
+    code, out, err = _run_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if code != 0:
+        raise RuntimeError(f"Failed to read branch: {err}")
+    return out
+
+
+def ensure_clean_issue_branch(
+    repo_path: str, default_branch: str, issue_number: int, token: str = ""
+) -> str:
+    if not Path(repo_path).exists():
+        raise RuntimeError(f"Repo path not found: {repo_path}")
+
+    branch_name = f"fix/issue-{issue_number}"
+    code, _, err = _run_git(repo_path, [*_auth_args(token), "fetch", "origin", default_branch, "--prune"])
+    if code != 0:
+        raise RuntimeError(f"git fetch failed: {_redact(err, token)}")
+    _run_git(repo_path, ["reset", "--hard"])
+    _run_git(repo_path, ["clean", "-fd"])
+
+    code, _, err = _run_git(repo_path, ["checkout", default_branch])
+    if code != 0:
+        raise RuntimeError(f"Could not checkout {default_branch}: {err}")
+
+    # Start from exactly what is on GitHub, not from a stale local branch.
+    code, _, err = _run_git(repo_path, ["reset", "--hard", f"origin/{default_branch}"])
+    if code != 0:
+        raise RuntimeError(f"Could not update {default_branch}: {err}")
+
+    code, _, err = _run_git(repo_path, ["checkout", "-B", branch_name])
+    if code != 0:
+        raise RuntimeError(f"Could not create branch {branch_name}: {err}")
+
+    current = get_current_branch(repo_path)
+    if current in PROTECTED_BRANCHES or current == default_branch:
+        raise RuntimeError(f"Blocked operation on protected branch: {current}")
+
+    return branch_name
+
+
+def get_status_and_diff(repo_path: str) -> dict:
+    _, status_out, _ = _run_git(repo_path, ["status", "--porcelain"])
+    changed_files = [line[3:].strip() for line in status_out.splitlines() if line.strip()]
+    # Mark new files as "intent to add" so `git diff` shows their content too.
+    _run_git(repo_path, ["add", "--intent-to-add", "--all"])
+    _, diff_out, _ = _run_git(repo_path, ["diff"])
+    return {
+        "has_changes": len(changed_files) > 0,
+        "changed_files": changed_files,
+        "diff": diff_out[:120000],
+    }
+
+
+def commit_and_optionally_push(
+    repo_path: str,
+    default_branch: str,
+    issue_number: int,
+    issue_title: str,
+    author_name: str,
+    author_email: str,
+    allow_commit: bool,
+    allow_push: bool,
+    token: str = "",
+    github_owner: str = "",
+    github_repo: str = "",
+) -> dict:
+    current = get_current_branch(repo_path)
+    if current in PROTECTED_BRANCHES or current == default_branch:
+        raise RuntimeError(f"Blocked commit/push on protected branch: {current}")
+
+    info = get_status_and_diff(repo_path)
+    if not info["has_changes"]:
+        return {"committed": False, "pushed": False, "branch": current, **info}
+
+    if not allow_commit:
+        _run_git(repo_path, ["reset", "--hard"])
+        _run_git(repo_path, ["clean", "-fd"])
+        return {"committed": False, "pushed": False, "branch": current, **info}
+
+    code, _, err = _run_git(repo_path, ["add", "-A"])
+    if code != 0:
+        raise RuntimeError(f"git add failed: {err}")
+
+    author_env = {
+        "GIT_AUTHOR_NAME": author_name,
+        "GIT_AUTHOR_EMAIL": author_email,
+        "GIT_COMMITTER_NAME": author_name,
+        "GIT_COMMITTER_EMAIL": author_email,
+    }
+    clean_title = issue_title.replace('"', "'").strip()[:72]
+    commit_msg = f"fix: #{issue_number} {clean_title}"
+
+    code, _, err = _run_git(repo_path, ["commit", "-m", commit_msg], env=author_env)
+    if code != 0:
+        raise RuntimeError(f"git commit failed: {err}")
+
+    pushed = False
+    if allow_push and token and github_owner and github_repo:
+        remote_url = f"https://github.com/{github_owner}/{github_repo}.git"
+        code, _, err = _run_git(repo_path, [*_auth_args(token), "push", remote_url, f"HEAD:refs/heads/{current}"])
+        if code != 0:
+            raise RuntimeError(f"git push failed: {_redact(err, token)}")
+        pushed = True
+
+    return {"committed": True, "pushed": pushed, "branch": current, **info}
+
+
+def discard_branch(repo_path: str, default_branch: str, branch_name: str) -> None:
+    if branch_name in PROTECTED_BRANCHES or branch_name == default_branch:
+        return
+    _run_git(repo_path, ["reset", "--hard"])
+    _run_git(repo_path, ["clean", "-fd"])
+    _run_git(repo_path, ["checkout", default_branch])
+    _run_git(repo_path, ["branch", "-D", branch_name])

@@ -10,8 +10,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+import ai_runner
 import db
 import github_service as gh
+from worker import IssueWorker
 
 def _load_env():
     env_file = Path(__file__).resolve().parent / ".env"
@@ -38,6 +40,7 @@ ISSUE_REFRESH_SECONDS = 30
 FULL_SYNC_SECONDS = 120
 
 _repo_locks: dict[int, asyncio.Lock] = {}
+_git_locks: dict[int, asyncio.Lock] = {}
 _activity_etags: dict[int, str | None] = {}
 _last_issue_sync: dict[int, float] = {}
 _last_full_sync: dict[int, float] = {}
@@ -48,6 +51,15 @@ def _lock(repo_id: int) -> asyncio.Lock:
     if repo_id not in _repo_locks:
         _repo_locks[repo_id] = asyncio.Lock()
     return _repo_locks[repo_id]
+
+
+def _git_lock(repo_id: int) -> asyncio.Lock:
+    """Guards the repo's working copy. Held by the AI worker for a whole run and by
+    git fetch, so they never run git in the same clone at once. Kept separate from
+    _lock so issue syncing stays live while the AI is working."""
+    if repo_id not in _git_locks:
+        _git_locks[repo_id] = asyncio.Lock()
+    return _git_locks[repo_id]
 
 
 def _repo_and_token(repo_id: int) -> tuple[dict, str]:
@@ -81,26 +93,27 @@ async def sync_single_repo(repo_id: int) -> dict:
         repo, token = _repo_and_token(repo_id)
         local_path = Path(repo["local_path"])
         try:
-            await gh.clone_or_fetch_repo(
-                repo["github_owner"],
-                repo["github_repo"],
-                local_path,
-                repo["default_branch"],
-                token,
-            )
-            latest_sha, new_commits = await gh.extract_new_commits(
-                local_path, repo["default_branch"], repo.get("last_commit_sha")
-            )
-            indexed = db.index_commits_fts(repo_id, new_commits)
+            indexed = 0
+            repo_update: dict = {"clone_status": "READY", "clone_error": None}
+            git_lock = _git_lock(repo_id)
+            # If the AI worker is using the clone, skip git this time (issues still
+            # sync) rather than making the caller wait for the whole AI run.
+            if not git_lock.locked():
+                async with git_lock:
+                    await gh.clone_or_fetch_repo(
+                        repo["github_owner"],
+                        repo["github_repo"],
+                        local_path,
+                        repo["default_branch"],
+                        token,
+                    )
+                    latest_sha, new_commits = await gh.extract_new_commits(
+                        local_path, repo["default_branch"], repo.get("last_commit_sha")
+                    )
+                indexed = db.index_commits_fts(repo_id, new_commits)
+                repo_update["last_commit_sha"] = latest_sha
             stats = await _sync_issues_unlocked(repo, token)
-            db.update_repo(
-                repo_id,
-                {
-                    "clone_status": "READY",
-                    "clone_error": None,
-                    "last_commit_sha": latest_sha,
-                },
-            )
+            db.update_repo(repo_id, repo_update)
             _last_full_sync[repo_id] = time.monotonic()
             stats["commits_indexed"] = indexed
             return stats
@@ -156,9 +169,12 @@ async def lifespan(_app: FastAPI):
     db.init_db()
     REPOS_DIR.mkdir(parents=True, exist_ok=True)
     task = asyncio.create_task(live_poller())
+    worker = IssueWorker(git_lock=_git_lock)
+    worker.start()
     try:
         yield
     finally:
+        await worker.stop()
         task.cancel()
 
 
@@ -190,6 +206,7 @@ class AddRepoBody(BaseModel):
     auto_trigger_assigned: bool = True
     debounce_seconds: int = 150
     skip_labels: str = "no-claude,already fixed,needs-human"
+    ai_provider: str = ""  # "" = inherit the global default
 
 
 class UpdateRepoBody(BaseModel):
@@ -206,6 +223,18 @@ class UpdateRepoBody(BaseModel):
     debounce_seconds: int | None = None
     skip_labels: str | None = None
     enabled: bool | None = None
+    ai_provider: str | None = None  # "" = inherit the global default
+
+
+class QueueIssueBody(BaseModel):
+    ai_provider: str | None = None  # per-task override; None/"" = repo or global default
+
+
+class AiConfigBody(BaseModel):
+    default_ai_provider: str = "claude"
+    claude_model_name: str | None = None
+    gemini_model_name: str | None = None
+    ai_rules: str | None = None
 
 
 class ReorderQueueBody(BaseModel):
@@ -233,6 +262,39 @@ async def health():
 async def api_changes():
     """Tiny endpoint the dashboard polls; it reloads data only when this changes."""
     return {"version": db.data_fingerprint()}
+
+
+@app.get("/api/ai/status")
+async def api_ai_status():
+    # check_cli_status runs `<cli> --version` (blocking), so keep it off the event loop.
+    cli = await asyncio.to_thread(ai_runner.check_cli_status)
+    provider = db.get_setting("default_ai_provider", "claude") or "claude"
+    return {
+        "cli": cli,
+        "default_ai_provider": provider if provider in db.VALID_AI_PROVIDERS else "claude",
+        "claude_model_name": db.get_setting("claude_model_name", ""),
+        "gemini_model_name": db.get_setting("gemini_model_name", ""),
+        "ai_rules": db.get_setting("ai_rules", "") or ai_runner.DEFAULT_AI_RULES,
+        "default_ai_rules": ai_runner.DEFAULT_AI_RULES,
+    }
+
+
+@app.post("/api/ai/config")
+async def api_ai_config(body: AiConfigBody):
+    try:
+        provider = db.normalize_ai_provider(body.default_ai_provider, allow_empty=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    db.set_setting("default_ai_provider", provider)
+    if body.claude_model_name is not None:
+        db.set_setting("claude_model_name", body.claude_model_name.strip())
+    if body.gemini_model_name is not None:
+        db.set_setting("gemini_model_name", body.gemini_model_name.strip())
+    if body.ai_rules is not None:
+        rules = body.ai_rules.strip()
+        # Saving the built-in rules (or nothing) stores "", i.e. "use the default".
+        db.set_setting("ai_rules", "" if rules == ai_runner.DEFAULT_AI_RULES.strip() else rules)
+    return await api_ai_status()
 
 
 @app.get("/api/github/status")
@@ -283,6 +345,7 @@ async def api_list_repos():
 async def api_add_repo(body: AddRepoBody):
     try:
         owner, repo_name = gh.parse_repo_url(body.repo_url)
+        ai_provider = db.normalize_ai_provider(body.ai_provider)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -319,6 +382,7 @@ async def api_add_repo(body: AddRepoBody):
                 "auto_trigger_assigned": body.auto_trigger_assigned,
                 "debounce_seconds": body.debounce_seconds,
                 "skip_labels": body.skip_labels,
+                "ai_provider": ai_provider,
             }
         )
     except Exception as exc:
@@ -349,6 +413,11 @@ async def api_update_repo(repo_id: int, body: UpdateRepoBody):
             payload[bool_key] = int(bool(payload[bool_key]))
     if "token_override" in payload and payload["token_override"] == "":
         payload.pop("token_override")
+    if "ai_provider" in payload:
+        try:
+            payload["ai_provider"] = db.normalize_ai_provider(payload["ai_provider"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     updated = db.update_repo(repo_id, payload)
     if not updated:
         raise HTTPException(status_code=404, detail="Repo not found")
@@ -385,24 +454,36 @@ async def api_list_issues(repo_id: int, include_closed: bool = False):
 
 
 @app.get("/api/issues/{issue_row_id}")
-async def api_issue_detail(issue_row_id: int):
+async def api_issue_detail(issue_row_id: int, comments: bool = True):
+    """Issue detail, GitHub comments and the latest AI run (logs, diff, summary, branch).
+
+    comments=false skips the GitHub call; the dashboard uses it to refresh the AI
+    run section every few seconds while a run is streaming logs.
+    """
     issue = db.get_issue(issue_row_id)
     if not issue:
         raise HTTPException(status_code=404, detail="Issue not found")
-    repo = db.get_repo(issue["repo_id"], include_secret=True)
-    token = db.get_repo_token(repo) if repo else ""
-    comments = []
-    if token:
-        comments = await gh.fetch_issue_comments(
-            issue["github_owner"], issue["github_repo"], issue["issue_number"], token
-        )
-    return {"issue": issue, "comments": comments}
+    gh_comments = []
+    if comments:
+        repo = db.get_repo(issue["repo_id"], include_secret=True)
+        token = db.get_repo_token(repo) if repo else ""
+        if token:
+            gh_comments = await gh.fetch_issue_comments(
+                issue["github_owner"], issue["github_repo"], issue["issue_number"], token
+            )
+    return {"issue": issue, "comments": gh_comments, "ai_run": db.get_latest_ai_run(issue_row_id)}
 
 
 @app.post("/api/issues/{issue_row_id}/{action}")
-async def api_issue_action(issue_row_id: int, action: str):
+async def api_issue_action(issue_row_id: int, action: str, body: QueueIssueBody | None = None):
     if action not in ("queue", "pause", "cancel", "resume"):
         raise HTTPException(status_code=400, detail="Unsupported action")
+    ai_provider = None
+    if action == "queue" and body is not None and body.ai_provider is not None:
+        try:
+            ai_provider = db.normalize_ai_provider(body.ai_provider)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     if action in ("queue", "resume"):
         current = db.get_issue(issue_row_id)
         if not current:
@@ -415,7 +496,7 @@ async def api_issue_action(issue_row_id: int, action: str):
                 status_code=409,
                 detail=f"Issue already has a linked pull request ({nums}); the AI will not start it.",
             )
-    updated = db.set_issue_workflow(issue_row_id, action)
+    updated = db.set_issue_workflow(issue_row_id, action, ai_provider=ai_provider)
     if not updated:
         raise HTTPException(status_code=404, detail="Issue not found")
     return {"issue": updated, "queue": db.list_queue()}

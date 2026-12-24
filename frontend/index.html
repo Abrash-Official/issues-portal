@@ -113,6 +113,11 @@
           <span id="liveDot" class="h-2 w-2 rounded-full bg-slate-400"></span>
           <span id="liveText" class="hidden lg:inline">Connecting</span>
         </span>
+        <button id="aiModelsBtn" onclick="openAiModal()" title="AI models" class="btn-outline px-2.5 sm:px-3">
+          <i data-lucide="bot" class="h-4 w-4 text-violet-500"></i>
+          <span class="hidden md:inline">AI Models</span>
+          <span id="aiDefaultChip" class="hidden rounded-full bg-violet-50 px-1.5 text-[10px] font-semibold uppercase text-violet-700 dark:bg-violet-500/15 dark:text-violet-300 lg:inline"></span>
+        </button>
         <button id="ghStatusBtn" onclick="openModal('githubModal')" title="GitHub account" class="btn-outline px-2.5 sm:px-3">
           <img id="ghAvatar" alt="" class="hidden h-4 w-4 rounded-full" />
           <svg id="ghIcon" class="h-4 w-4" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
@@ -281,6 +286,84 @@
     <div id="issueDrawerBody" class="scroll-thin flex-1 space-y-5 overflow-y-auto p-4"></div>
   </aside>
 
+  <!-- AI MODELS MODAL -->
+  <div id="aiModal" class="fixed inset-0 z-50 hidden items-end justify-center bg-slate-900/50 backdrop-blur-sm sm:items-center sm:p-4">
+    <div class="anim-sheet flex max-h-[92vh] w-full max-w-2xl flex-col rounded-t-2xl bg-white shadow-2xl dark:bg-slate-800 sm:rounded-2xl">
+      <div class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-700">
+        <div class="flex min-w-0 items-center gap-3">
+          <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 text-white shadow-sm">
+            <i data-lucide="bot" class="h-5 w-5"></i>
+          </div>
+          <div class="min-w-0">
+            <h3 class="truncate text-base font-semibold">AI Models</h3>
+            <p class="truncate text-xs muted">Which AI fixes your issues, and the rules it must follow</p>
+          </div>
+        </div>
+        <button onclick="closeModal('aiModal')" title="Close" class="btn-icon btn-sm shrink-0"><i data-lucide="x" class="h-4 w-4"></i></button>
+      </div>
+
+      <div class="scroll-thin flex-1 space-y-5 overflow-y-auto px-5 py-4">
+        <section>
+          <div class="mb-2 flex items-center justify-between">
+            <h4 class="text-xs font-semibold uppercase tracking-wider muted">CLI status on the server</h4>
+            <button type="button" onclick="loadAiStatus(true)" class="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+              <i data-lucide="rotate-cw" class="h-3 w-3"></i> Re-check
+            </button>
+          </div>
+          <div id="aiCliStatus" class="grid grid-cols-1 gap-3 sm:grid-cols-2"></div>
+        </section>
+
+        <section>
+          <h4 class="mb-2 text-xs font-semibold uppercase tracking-wider muted">Global default model</h4>
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label class="ai-choice flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3.5 transition hover:border-indigo-300 has-[:checked]:border-indigo-500 has-[:checked]:bg-indigo-50/60 has-[:checked]:ring-2 has-[:checked]:ring-indigo-500/20 dark:border-slate-700 dark:has-[:checked]:bg-indigo-500/10">
+              <input type="radio" name="aiDefaultProvider" value="claude" class="mt-1 h-4 w-4 text-indigo-600 focus:ring-indigo-500" />
+              <span>
+                <span class="flex items-center gap-1.5 text-sm font-semibold"><i data-lucide="sparkles" class="h-4 w-4 text-orange-500"></i>Claude</span>
+                <span class="mt-0.5 block text-xs muted">Claude CLI (<code>claude</code>) — default</span>
+              </span>
+            </label>
+            <label class="ai-choice flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3.5 transition hover:border-indigo-300 has-[:checked]:border-indigo-500 has-[:checked]:bg-indigo-50/60 has-[:checked]:ring-2 has-[:checked]:ring-indigo-500/20 dark:border-slate-700 dark:has-[:checked]:bg-indigo-500/10">
+              <input type="radio" name="aiDefaultProvider" value="gemini" class="mt-1 h-4 w-4 text-indigo-600 focus:ring-indigo-500" />
+              <span>
+                <span class="flex items-center gap-1.5 text-sm font-semibold"><i data-lucide="gem" class="h-4 w-4 text-sky-500"></i>Gemini</span>
+                <span class="mt-0.5 block text-xs muted">Antigravity CLI (<code>agy</code>)</span>
+              </span>
+            </label>
+          </div>
+          <p class="mt-2 text-[11px] muted">Each repo can override this in its settings, and each task can override it when you press Queue AI.</p>
+        </section>
+
+        <section class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label class="field-label" for="aiClaudeModel">Claude model name (optional)</label>
+            <input id="aiClaudeModel" type="text" autocomplete="off" placeholder="CLI default" class="input" />
+          </div>
+          <div>
+            <label class="field-label" for="aiGeminiModel">Gemini model name (optional)</label>
+            <input id="aiGeminiModel" type="text" autocomplete="off" placeholder="CLI default" class="input" />
+          </div>
+        </section>
+
+        <section>
+          <div class="mb-1 flex items-center justify-between">
+            <label class="field-label mb-0" for="aiRules">AI rules</label>
+            <button type="button" onclick="resetAiRules()" class="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+              <i data-lucide="undo-2" class="h-3 w-3"></i> Reset to default
+            </button>
+          </div>
+          <textarea id="aiRules" rows="9" spellcheck="false" class="input font-mono text-xs leading-relaxed"></textarea>
+          <p class="mt-1 text-[11px] muted">Added to every prompt. Keep the <code>STATUS: READY_FOR_REVIEW</code> / <code>STATUS: NEEDS_INPUT</code> line, which the worker uses to decide the result.</p>
+        </section>
+      </div>
+
+      <div class="flex shrink-0 flex-col-reverse gap-2 border-t border-slate-200 px-5 py-4 dark:border-slate-700 sm:flex-row sm:justify-end">
+        <button onclick="closeModal('aiModal')" class="btn-outline">Cancel</button>
+        <button id="aiSaveBtn" onclick="saveAiConfig()" class="btn-primary"><i data-lucide="save" class="h-4 w-4"></i>Save AI settings</button>
+      </div>
+    </div>
+  </div>
+
   <!-- CONNECT GITHUB MODAL -->
   <div id="githubModal" class="fixed inset-0 z-50 hidden items-end justify-center bg-slate-900/50 backdrop-blur-sm sm:items-center sm:p-4">
     <div class="anim-sheet w-full max-w-md rounded-t-2xl bg-white p-5 shadow-2xl dark:bg-slate-800 sm:rounded-2xl sm:p-6">
@@ -381,6 +464,15 @@
         <div>
           <label class="field-label" for="fSkipLabels">Skip auto-trigger labels (comma-separated)</label>
           <input id="fSkipLabels" type="text" value="no-claude,already fixed,needs-human" class="input" />
+        </div>
+
+        <div>
+          <label class="field-label" for="fAiProvider">Default AI model</label>
+          <select id="fAiProvider" class="input">
+            <option value="">Inherit global default</option>
+            <option value="claude">Claude</option>
+            <option value="gemini">Gemini</option>
+          </select>
         </div>
 
         <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm dark:border-slate-700 dark:bg-slate-900/60">
@@ -531,7 +623,7 @@
 
     // Lock page scroll while any overlay is open.
     function syncScrollLock() {
-      const open = ['githubModal', 'repoModal', 'queueDrawer', 'issueDrawer']
+      const open = ['githubModal', 'repoModal', 'aiModal', 'queueDrawer', 'issueDrawer']
         .some(id => !document.getElementById(id).classList.contains('hidden'));
       document.body.classList.toggle('overflow-hidden', open);
     }
@@ -551,6 +643,7 @@
       if (e.key !== 'Escape') return;
       closeModal('githubModal');
       closeModal('repoModal');
+      closeModal('aiModal');
       closeIssueDrawer();
       toggleQueueDrawer(false);
     });
@@ -850,6 +943,8 @@
         if (prs.length && !['RUNNING', 'NEEDS_INPUT'].includes(wf)) {
           // A PR already exists: the AI will not start, so offer the PR instead of "Queue AI".
           actions = `<a href="${esc(prs[0].url)}" target="_blank" rel="noopener" class="btn-outline btn-sm"><i data-lucide="git-pull-request" class="h-3.5 w-3.5"></i>View PR</a>`;
+        } else if (wf === 'RUNNING') {
+          actions = `<span class="chip bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30"><i data-lucide="loader-circle" class="h-3 w-3 animate-spin"></i>AI working</span>`;
         } else if (wf === 'PAUSED' || wf === 'CANCELLED') {
           actions = `<button onclick="issueAction(${iss.id}, 'resume')" class="btn-success btn-sm"><i data-lucide="play" class="h-3.5 w-3.5"></i>Resume</button>`;
         } else if (wf === 'QUEUED' || wf === 'PENDING_DEBOUNCE') {
@@ -889,9 +984,178 @@
       refreshIcons();
     }
 
-    async function issueAction(issueId, action) {
+    // ---- AI models -----------------------------------------------------------
+    let aiStatus = null;
+    const PROVIDER_LABELS = { claude: 'Claude', gemini: 'Gemini' };
+    function providerLabel(p) { return PROVIDER_LABELS[p] || 'Claude'; }
+
+    // What "Default" means for the issue drawer: repo setting, else the global default.
+    function effectiveProvider() {
+      return (activeRepo && activeRepo.ai_provider) || (aiStatus && aiStatus.default_ai_provider) || 'claude';
+    }
+
+    function renderAiDefaultChip() {
+      const chip = document.getElementById('aiDefaultChip');
+      if (!aiStatus) return;
+      chip.textContent = providerLabel(aiStatus.default_ai_provider);
+    }
+
+    function cliCard(key, info) {
+      const ok = info && info.installed;
+      const icon = key === 'gemini' ? 'gem' : 'sparkles';
+      return `
+        <div class="rounded-xl border p-3.5 ${ok ? 'border-emerald-200 bg-emerald-50/60 dark:border-emerald-500/30 dark:bg-emerald-500/10' : 'border-rose-200 bg-rose-50/60 dark:border-rose-500/30 dark:bg-rose-500/10'}">
+          <div class="flex items-center justify-between gap-2">
+            <span class="flex items-center gap-1.5 text-sm font-semibold"><i data-lucide="${icon}" class="h-4 w-4"></i>${esc((info && info.label) || key)}</span>
+            <span class="chip ${ok ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'}">
+              <i data-lucide="${ok ? 'circle-check' : 'circle-x'}" class="h-3 w-3"></i>${ok ? 'Installed' : 'Not found'}
+            </span>
+          </div>
+          <div class="mt-2 space-y-0.5 font-mono text-[11px] muted">
+            ${ok
+              ? `<div class="truncate" title="${esc(info.version)}">${esc(info.version || 'installed')}</div><div class="truncate" title="${esc(info.binary)}">${esc(info.binary)}</div>`
+              : `<div>Install the <code>${key === 'gemini' ? 'agy' : 'claude'}</code> CLI on the VPS to use this model.</div>`}
+          </div>
+        </div>`;
+    }
+
+    async function loadAiStatus(fillForm = false) {
+      if (fillForm) {
+        document.getElementById('aiCliStatus').innerHTML =
+          '<div class="h-24 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-700/50"></div><div class="h-24 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-700/50"></div>';
+      }
+      aiStatus = await api('/api/ai/status');
+      renderAiDefaultChip();
+      if (!fillForm) return;
+      document.getElementById('aiCliStatus').innerHTML = cliCard('claude', aiStatus.cli.claude) + cliCard('gemini', aiStatus.cli.gemini);
+      document.querySelectorAll('input[name="aiDefaultProvider"]').forEach(r => { r.checked = r.value === aiStatus.default_ai_provider; });
+      document.getElementById('aiClaudeModel').value = aiStatus.claude_model_name || '';
+      document.getElementById('aiGeminiModel').value = aiStatus.gemini_model_name || '';
+      document.getElementById('aiRules').value = aiStatus.ai_rules || '';
+      refreshIcons();
+    }
+
+    function openAiModal() {
+      openModal('aiModal');
+      loadAiStatus(true).catch(e => toast(e.message));
+    }
+
+    function resetAiRules() {
+      if (aiStatus) document.getElementById('aiRules').value = aiStatus.default_ai_rules;
+    }
+
+    async function saveAiConfig() {
+      const btn = document.getElementById('aiSaveBtn');
+      const picked = document.querySelector('input[name="aiDefaultProvider"]:checked');
+      btn.disabled = true;
       try {
-        const res = await api(`/api/issues/${issueId}/${action}`, { method: 'POST' });
+        aiStatus = await api('/api/ai/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            default_ai_provider: picked ? picked.value : 'claude',
+            claude_model_name: document.getElementById('aiClaudeModel').value.trim(),
+            gemini_model_name: document.getElementById('aiGeminiModel').value.trim(),
+            ai_rules: document.getElementById('aiRules').value,
+          }),
+        });
+        renderAiDefaultChip();
+        closeModal('aiModal');
+        toast(`AI settings saved — default: ${providerLabel(aiStatus.default_ai_provider)}`);
+      } catch (e) { toast(e.message); }
+      finally { btn.disabled = false; }
+    }
+
+    // ---- AI run (issue drawer) ------------------------------------------------
+    const RUN_STYLES = {
+      RUNNING: ['bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30', 'loader-circle', 'Running'],
+      READY_FOR_REVIEW: ['bg-teal-50 text-teal-700 ring-teal-200 dark:bg-teal-500/10 dark:text-teal-300 dark:ring-teal-500/30', 'circle-check', 'Ready for review'],
+      NEEDS_INPUT: ['bg-violet-50 text-violet-700 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30', 'message-circle-question', 'Needs input'],
+      FAILED: ['bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30', 'circle-x', 'Failed'],
+      INTERRUPTED: ['bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30', 'circle-pause', 'Interrupted'],
+    };
+
+    function diffHtml(diff) {
+      return diff.split('\n').map(line => {
+        let cls = 'text-slate-300';
+        if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')) cls = 'text-slate-400 font-semibold';
+        else if (line.startsWith('+')) cls = 'bg-emerald-500/15 text-emerald-300';
+        else if (line.startsWith('-')) cls = 'bg-rose-500/15 text-rose-300';
+        else if (line.startsWith('@@')) cls = 'text-sky-300';
+        return `<div class="${cls} px-3">${esc(line) || '&nbsp;'}</div>`;
+      }).join('');
+    }
+
+    function aiRunHtml(run) {
+      if (!run) return '';
+      const [tone, icon, label] = RUN_STYLES[run.status] || RUN_STYLES.FAILED;
+      const running = run.status === 'RUNNING';
+      const files = (run.diff_text || '').split('\n').filter(l => l.startsWith('diff --git')).length;
+      return `
+        <div class="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700">
+          <div class="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-700 dark:bg-slate-800/60">
+            <i data-lucide="bot" class="h-4 w-4 text-violet-500"></i>
+            <span class="text-xs font-semibold uppercase tracking-wider muted">Latest AI run</span>
+            <span class="chip ring-1 ${tone}"><i data-lucide="${icon}" class="h-3 w-3 ${running ? 'animate-spin' : ''}"></i>${label}</span>
+            <span class="chip bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">${esc(providerLabel(run.provider))}</span>
+            ${run.branch_name ? `<span class="chip bg-slate-100 font-mono text-slate-600 dark:bg-slate-700 dark:text-slate-300"><i data-lucide="git-branch" class="h-3 w-3"></i>${esc(run.branch_name)}</span>` : ''}
+            <span class="ml-auto text-[11px] muted">${esc(run.started_at || '')}${run.finished_at ? ' → ' + esc(run.finished_at.slice(11)) : ''} UTC</span>
+          </div>
+          <div class="space-y-3 p-4">
+            ${run.summary_text && !running ? `
+              <div>
+                <div class="mb-1 text-[11px] font-semibold uppercase tracking-wider muted">Summary</div>
+                <pre class="scroll-thin max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-50 p-3 font-sans text-sm leading-relaxed dark:bg-slate-900/60">${esc(run.summary_text)}</pre>
+              </div>` : ''}
+            <details ${running || !run.diff_text ? 'open' : ''} class="group">
+              <summary class="flex cursor-pointer select-none items-center gap-1 text-[11px] font-semibold uppercase tracking-wider muted">
+                <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> Logs
+              </summary>
+              <pre id="aiRunLog" class="scroll-thin mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-slate-200">${esc(run.logs || 'Waiting for output…')}</pre>
+            </details>
+            ${run.diff_text ? `
+              <details open class="group">
+                <summary class="flex cursor-pointer select-none items-center gap-1 text-[11px] font-semibold uppercase tracking-wider muted">
+                  <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> Git diff · ${files} file${files === 1 ? '' : 's'}
+                </summary>
+                <div class="scroll-thin mt-2 max-h-96 overflow-auto rounded-lg bg-slate-900 py-2 font-mono text-[11px] leading-relaxed"><div class="min-w-max">${diffHtml(run.diff_text)}</div></div>
+              </details>` : ''}
+          </div>
+        </div>`;
+    }
+
+    // Keep the log pinned to the newest line, unless you scrolled up to read.
+    function scrollRunLogToEnd(force) {
+      const log = document.getElementById('aiRunLog');
+      if (log && (force || log.dataset.pinned !== 'false')) log.scrollTop = log.scrollHeight;
+      if (log && !log.dataset.bound) {
+        log.dataset.bound = '1';
+        log.addEventListener('scroll', () => {
+          log.dataset.pinned = String(log.scrollHeight - log.scrollTop - log.clientHeight < 24);
+        });
+      }
+    }
+
+    async function refreshAiRunSection(issueId) {
+      const box = document.getElementById('aiRunSection');
+      if (!box) return;
+      const data = await api(`/api/issues/${issueId}?comments=false`);
+      if (issueId !== openIssueId) return;
+      const html = aiRunHtml(data.ai_run);
+      if (box.dataset.last === html) return;
+      const old = document.getElementById('aiRunLog');
+      const pinned = !old || old.dataset.pinned !== 'false';
+      box.dataset.last = html;
+      box.innerHTML = html;
+      refreshIcons();
+      scrollRunLogToEnd(pinned);
+    }
+
+    async function issueAction(issueId, action, body) {
+      try {
+        const res = await api(`/api/issues/${issueId}/${action}`, {
+          method: 'POST',
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
         queueData = res.queue;
         renderQueue();
         if (activeRepo) {
@@ -967,7 +1231,14 @@
               </a>
             </div>
             <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
-              <button onclick="issueAction(${iss.id}, 'queue')" ${blocked ? 'disabled title="A pull request already exists for this issue"' : ''} class="btn-primary"><i data-lucide="sparkles" class="h-4 w-4"></i>Queue AI</button>
+              <div class="col-span-2 flex overflow-hidden rounded-lg shadow-sm sm:col-span-1">
+                <button onclick="issueAction(${iss.id}, 'queue', { ai_provider: document.getElementById('detailAiProvider').value })" ${blocked ? 'disabled title="A pull request already exists for this issue"' : ''} class="btn-primary flex-1 rounded-r-none shadow-none"><i data-lucide="sparkles" class="h-4 w-4"></i>Queue AI</button>
+                <select id="detailAiProvider" title="Model for this task" class="border-0 border-l border-indigo-500 bg-indigo-600 py-0 pl-2 pr-7 text-xs font-medium text-white focus:ring-2 focus:ring-indigo-300 disabled:opacity-50" ${blocked ? 'disabled' : ''}>
+                  <option value="">Default (${esc(providerLabel(effectiveProvider()))})</option>
+                  <option value="claude">Claude</option>
+                  <option value="gemini">Gemini</option>
+                </select>
+              </div>
               <button onclick="issueAction(${iss.id}, 'pause')" class="btn-outline"><i data-lucide="pause" class="h-4 w-4"></i>Pause</button>
               <button onclick="issueAction(${iss.id}, 'cancel')" class="btn-danger"><i data-lucide="x" class="h-4 w-4"></i>Cancel</button>
               <button onclick="issueAction(${iss.id}, 'resume')" class="btn-outline text-emerald-600 dark:text-emerald-400"><i data-lucide="play" class="h-4 w-4"></i>Resume</button>
@@ -975,6 +1246,8 @@
           </div>
 
           ${prsHtml}
+
+          <div id="aiRunSection">${aiRunHtml(data.ai_run)}</div>
 
           <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/50">
             <div class="mb-2 text-xs font-semibold uppercase tracking-wider muted">Description</div>
@@ -988,6 +1261,7 @@
             ${commentsHtml}
           </div>`;
         refreshIcons();
+        scrollRunLogToEnd(true);
       } catch (e) {
         document.getElementById('issueDrawerBody').innerHTML = `<div class="rounded-xl bg-rose-50 p-4 text-sm text-rose-700 dark:bg-rose-500/10 dark:text-rose-300">${esc(e.message)}</div>`;
       }
@@ -1084,6 +1358,7 @@
       document.getElementById('fDebounce').value = 150;
       document.getElementById('fTokenOverride').value = '';
       document.getElementById('fSkipLabels').value = 'no-claude,already fixed,needs-human';
+      document.getElementById('fAiProvider').value = '';
       document.getElementById('fAllowCommit').checked = true;
       document.getElementById('fAllowPush').checked = false;
       document.getElementById('fAllowPr').checked = false;
@@ -1106,6 +1381,7 @@
       document.getElementById('fDebounce').value = r.debounce_seconds;
       document.getElementById('fTokenOverride').value = '';
       document.getElementById('fSkipLabels').value = r.skip_labels;
+      document.getElementById('fAiProvider').value = r.ai_provider || '';
       document.getElementById('fAllowCommit').checked = Boolean(r.allow_branch_commit);
       document.getElementById('fAllowPush').checked = Boolean(r.allow_branch_push);
       document.getElementById('fAllowPr').checked = Boolean(r.allow_auto_pr);
@@ -1124,6 +1400,7 @@
         debounce_seconds: parseInt(document.getElementById('fDebounce').value || '150', 10),
         token_override: document.getElementById('fTokenOverride').value.trim(),
         skip_labels: document.getElementById('fSkipLabels').value.trim(),
+        ai_provider: document.getElementById('fAiProvider').value,
         allow_branch_commit: document.getElementById('fAllowCommit').checked,
         allow_branch_push: document.getElementById('fAllowPush').checked,
         allow_auto_pr: document.getElementById('fAllowPr').checked,
@@ -1212,6 +1489,7 @@
                 <div class="flex items-center gap-1.5 text-sm font-medium">
                   <span class="chip shrink-0 ${q.priority === 1 ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300'}">P${q.priority}</span>
                   <span class="truncate">${esc(q.repo_name)} #${q.issue_number}</span>
+                  ${q.ai_provider ? `<span class="chip shrink-0 bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">${esc(providerLabel(q.ai_provider))}</span>` : ''}
                 </div>
                 <div class="mt-1 truncate text-xs muted">${esc(q.issue_title)}</div>
               </div>
@@ -1337,15 +1615,17 @@
       await loadRepos();
       if (activeRepo) {
         const data = await api(`/api/repos/${activeRepo.id}/issues`);
-        const before = openIssueId ? JSON.stringify(activeIssues.find(i => i.id === openIssueId) || null) : null;
+        // updated_at changes on every sync, so leave it out when deciding whether the open issue changed.
+        const snap = () => JSON.stringify({ ...(activeIssues.find(i => i.id === openIssueId) || {}), updated_at: null });
+        const before = openIssueId ? snap() : null;
         activeRepo = data.repo;
         activeIssues = data.issues;
         updateActiveRepoHeader();
         populateLabelFilter();
         renderIssues();
         if (openIssueId) {
-          const after = JSON.stringify(activeIssues.find(i => i.id === openIssueId) || null);
-          if (before !== after) openIssueDetail(openIssueId);
+          if (before !== snap()) openIssueDetail(openIssueId);
+          else refreshAiRunSection(openIssueId);  // new log lines while the AI is running
         }
       }
       await loadQueue();
@@ -1387,6 +1667,7 @@
       refreshIcons();
       try {
         await loadGitHubStatus();
+        loadAiStatus().catch(() => {});
         await loadRepos();
         await loadQueue();
       } catch (e) {
