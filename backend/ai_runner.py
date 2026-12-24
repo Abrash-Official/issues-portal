@@ -159,7 +159,8 @@ def build_prompt(issue: dict, comments: list[dict], ai_rules: str, context: dict
         for i, run in enumerate(reversed(previous), 1):
             files = [ln[len("diff --git a/"):].split(" b/")[0] for ln in (run.get("diff_text") or "").splitlines() if ln.startswith("diff --git a/")]
             verdict = {
-                "REJECTED": "REJECTED by the reviewer; its changes were thrown away",
+                "REJECTED": "REJECTED by the reviewer. Its commit and files were deleted and are NOT in the code "
+                            "now; don't assume anything from it exists, and don't simply redo it",
                 "CANCELLED": "stopped by the reviewer; its changes were thrown away",
                 "FAILED": "failed; nothing was kept",
                 "CONTINUED": "kept; its changes are part of your starting point",

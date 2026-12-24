@@ -1568,7 +1568,7 @@
           if (idx !== -1) activeIssues[idx] = res.issue;
           renderIssues();
         }
-        toast(ACTION_TOASTS[action] || `Issue updated: ${action}`);
+        toast(res.notes && res.notes.length ? `${ACTION_TOASTS[action]}: ${res.notes.join('; ')}` : (ACTION_TOASTS[action] || `Issue updated: ${action}`));
         if (openIssueId === issueId) openIssueDetail(issueId);
         return res;
       } catch (e) {

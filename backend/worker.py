@@ -226,7 +226,8 @@ class IssueWorker:
                     issue["issue_number"],
                     token,
                 )
-                await _log(f"Checked out clean branch: {branch}")
+                base = await asyncio.to_thread(git_ops.short_sha, repo["local_path"], f"origin/{repo['default_branch']}")
+                await _log(f"Fresh branch {branch} from the latest {repo['default_branch']} ({base}); nothing from earlier attempts")
 
             await _activity("Collecting the issue, images and history")
             comments, context, folders = await self._gather_context(job, issue, repo, token, _log)
@@ -283,6 +284,7 @@ class IssueWorker:
                 summary_text=result["output"][-6000:],
             )
             db.finish_queue_job(job["id"], issue["id"], final_status)
+            await self._back_to_default(repo, _log)
         except asyncio.CancelledError:
             if not self._stop_requested:
                 raise  # server shutdown: recover_interrupted_jobs re-queues it on restart
@@ -296,6 +298,7 @@ class IssueWorker:
                         await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
             db.finish_ai_run(run_id=run_id, status="CANCELLED", branch_name="", diff_text="", summary_text="Stopped by you before it finished.")
             self._restore_previous(job, issue, "CANCELLED")
+            await self._back_to_default(repo, _log)
         except Exception as exc:
             await _log(f"ERROR: {exc}")
             db.finish_ai_run(run_id=run_id, status="FAILED", branch_name="", diff_text="", summary_text=str(exc))
@@ -303,6 +306,15 @@ class IssueWorker:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(git_ops.reset_worktree, repo["local_path"])
             self._restore_previous(job, issue, "NEEDS_INPUT")
+            await self._back_to_default(repo, _log)
+
+    async def _back_to_default(self, repo: dict, log) -> None:
+        """After every run the clone goes back to the default branch (at what is on
+        GitHub), so the next job and the git sync always start from current code."""
+        try:
+            await asyncio.to_thread(git_ops.return_to_default, repo["local_path"], repo["default_branch"])
+        except Exception as exc:
+            await log(f"Warning: could not switch back to {repo['default_branch']}: {exc}")
 
     def _restore_previous(self, job: dict, issue: dict, fallback_status: str) -> None:
         """A follow-up that failed or was stopped leaves the earlier result as it was."""

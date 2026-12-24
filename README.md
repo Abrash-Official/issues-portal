@@ -174,6 +174,8 @@ The issue panel only shows the actions that fit the issue's state:
 
 **AI tasks (no GitHub issue).** **New AI task** on a repo page (also offered when a repo has no open issues) takes a free-form prompt, images, AI, model and effort. Tasks are stored as issue rows with negative numbers (Task 1 = `-1`), shown with a *Task* badge, never closed by GitHub sync, and worked on in branch `ai/task-<n>` with commits titled `chore: AI task <n>: …`. Everything else (live progress, review, follow-ups, reject, push, patch) works the same; **Delete task** removes a task, its runs and its local branch.
 
+**Clean starts are enforced.** Every new attempt (first run, *Queue AI*, *Reject & try again*) starts on a fresh `fix/issue-<n>` made from the latest `origin/<default>`, and the worker refuses to start if that branch has any extra commit or leftover file (the log says "Fresh branch … from the latest master (sha); nothing from earlier attempts"). After every run the server's clone goes back to the default branch at what is on GitHub. Only *Ask for changes* / *Reply* deliberately build on the previous result.
+
 Rejecting deletes the bot's `fix/issue-<n>` branch on the server (and on GitHub, if it was pushed), marks the run `REJECTED` and the issue `REJECTED`, which is never picked up automatically again. With *try again*, a new job goes to the front of the queue.
 
 **Getting the changes onto your computer.** The run shows where its work is:

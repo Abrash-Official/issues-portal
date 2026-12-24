@@ -131,6 +131,13 @@ def ensure_clean_issue_branch(
     if current in PROTECTED_BRANCHES or current == default_branch:
         raise RuntimeError(f"Blocked operation on protected branch: {current}")
 
+    # Safety check: a fresh attempt must contain nothing from earlier (rejected) attempts.
+    _, head, _ = _run_git(repo_path, ["rev-parse", "HEAD"])
+    _, base, _ = _run_git(repo_path, ["rev-parse", f"origin/{default_branch}"])
+    _, dirty, _ = _run_git(repo_path, ["status", "--porcelain"])
+    if head != base or dirty.strip():
+        raise RuntimeError(f"{branch_name} is not a clean copy of origin/{default_branch}; refusing to start")
+
     return branch_name
 
 
@@ -203,13 +210,37 @@ def commit_and_optionally_push(
     return {"committed": True, "pushed": pushed, "branch": current, **info}
 
 
-def discard_branch(repo_path: str, default_branch: str, branch_name: str) -> None:
-    if branch_name in PROTECTED_BRANCHES or branch_name == default_branch:
-        return
+def branch_exists(repo_path: str, branch_name: str) -> bool:
+    code, _, _ = _run_git(repo_path, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}"])
+    return code == 0
+
+
+def return_to_default(repo_path: str, default_branch: str) -> None:
+    """Leave the clone on the default branch, at exactly what is on GitHub, with no
+    leftover files. The bot's branches are kept (they hold its results)."""
     _run_git(repo_path, ["reset", "--hard"])
     _run_git(repo_path, ["clean", "-fd"])
-    _run_git(repo_path, ["checkout", default_branch])
-    _run_git(repo_path, ["branch", "-D", branch_name])
+    code, _, err = _run_git(repo_path, ["checkout", default_branch])
+    if code != 0:
+        raise RuntimeError(f"Could not check out {default_branch}: {err}")
+    _run_git(repo_path, ["reset", "--hard", f"origin/{default_branch}"])
+
+
+def discard_branch(repo_path: str, default_branch: str, branch_name: str) -> str:
+    """Delete one of the bot's branches and everything on it: its commits and the files
+    it added. Returns the commit that was removed ("" if the branch didn't exist).
+    Raises if the branch is still there afterwards."""
+    if not branch_name or branch_name in PROTECTED_BRANCHES or branch_name == default_branch:
+        return ""
+    return_to_default(repo_path, default_branch)
+    if not branch_exists(repo_path, branch_name):
+        return ""
+    _, sha, _ = _run_git(repo_path, ["rev-parse", "--short", f"refs/heads/{branch_name}"])
+    code, _, err = _run_git(repo_path, ["branch", "-D", branch_name])
+    if code != 0 or branch_exists(repo_path, branch_name):
+        raise RuntimeError(f"Could not delete branch {branch_name}: {err}")
+    return sha
+
 
 def push_branch(repo_path: str, branch_name: str, token: str, github_owner: str, github_repo: str) -> None:
     """Push a local issue branch (committed earlier by the worker) to GitHub."""
@@ -240,3 +271,8 @@ def reset_worktree(repo_path: str) -> None:
     """Throw away uncommitted changes, keeping the current branch and its commits."""
     _run_git(repo_path, ["reset", "--hard"])
     _run_git(repo_path, ["clean", "-fd"])
+
+
+def short_sha(repo_path: str, ref: str = "HEAD") -> str:
+    _, out, _ = _run_git(repo_path, ["rev-parse", "--short", ref])
+    return out

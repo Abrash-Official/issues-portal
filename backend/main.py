@@ -649,7 +649,12 @@ async def _reject(issue_row_id: int, body: QueueIssueBody) -> dict:
                 notes.append(f"deleted {branch} on GitHub")
             except Exception as exc:
                 notes.append(str(exc))
-        await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
+        try:
+            removed = await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not remove the AI's changes: {exc}")
+        notes.append(f"deleted {branch} on the server (commit {removed} and its files are gone)" if removed
+                     else f"no {branch} branch left on the server")
     db.reject_ai_run(run["id"], issue_row_id)
     if body.retry:
         _blocked_by_pr(issue_row_id)
