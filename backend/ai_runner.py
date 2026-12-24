@@ -1,7 +1,8 @@
 import asyncio
-import shutil
 import subprocess
 from typing import Callable, Awaitable
+
+from claude_auth import auth_status as claude_auth_status, resolve_binary
 
 DEFAULT_AI_RULES = """1. Only modify files directly required to resolve this issue.
 2. Do not reformat unrelated code or install new dependencies unless explicitly requested.
@@ -24,14 +25,15 @@ def _cli_version(binary: str) -> str:
 
 
 def check_cli_status() -> dict:
-    claude_bin = shutil.which("claude")
-    agy_bin = shutil.which("agy")
+    claude_bin = resolve_binary("claude")
+    agy_bin = resolve_binary("agy")
     return {
         "claude": {
             "installed": bool(claude_bin),
             "binary": claude_bin or "",
             "version": _cli_version(claude_bin) if claude_bin else "",
             "label": "Claude Pro (Claude CLI)",
+            "auth": claude_auth_status() if claude_bin else {"logged_in": False},
         },
         "gemini": {
             "installed": bool(agy_bin),
@@ -57,16 +59,22 @@ def build_prompt(issue: dict, comments: list[dict], ai_rules: str) -> str:
     )
 
 
+# The Claude CLI accepts these aliases in lowercase ("Opus" -> "opus").
+CLAUDE_MODEL_ALIASES = {"opus", "sonnet", "haiku", "default", "opusplan"}
+
+
 def _build_command(provider: str, prompt: str, model_name: str = "") -> list[str]:
     if provider == "gemini":
-        cmd = ["agy", "ask"]
+        cmd = [resolve_binary("agy") or "agy", "ask"]
         if model_name:
             cmd.extend(["--model", model_name])
         cmd.append(prompt)
         return cmd
 
+    if model_name.strip().lower() in CLAUDE_MODEL_ALIASES:
+        model_name = model_name.strip().lower()
     cmd = [
-        "claude",
+        resolve_binary("claude") or "claude",
         "-p",
         prompt,
         "--output-format",
@@ -89,7 +97,7 @@ async def run_ai_task(
 ) -> dict:
     provider = provider if provider in ("claude", "gemini") else "claude"
     binary = "agy" if provider == "gemini" else "claude"
-    if not shutil.which(binary):
+    if not resolve_binary(binary):
         raise RuntimeError(f"CLI '{binary}' is not installed on the VPS")
 
     cmd = _build_command(provider, prompt, model_name=model_name)

@@ -85,6 +85,7 @@ issues-portal/
 │   ├── github_service.py      # GitHub REST calls, clone/fetch, commit extraction
 │   ├── worker.py              # IssueWorker: takes queued jobs and runs them one at a time
 │   ├── ai_runner.py           # Builds the prompt and runs the claude / agy CLI
+│   ├── claude_auth.py         # Install the Claude CLI and the "Connect Claude" sign-in
 │   ├── git_ops.py             # Issue branches, diff, commit and push (main/master always blocked)
 │   └── .env.example
 ├── frontend/
@@ -154,7 +155,15 @@ GitHub ──(every 2 s: 1 conditional request per repo)──▶ backend ──
 
 While a run is working, the worker holds a per-repo git lock, so the 2-minute `git fetch` skips that repo instead of interfering. Issue syncing stays live. If the server restarts mid-run (for example after an auto-deploy), the job goes back to the front of the queue and its run is marked `INTERRUPTED`.
 
-The CLIs must be installed and logged in on the VPS, for the same user that runs uvicorn. **AI Models** shows whether each one was found. No `.env` changes are needed.
+### Connecting Claude
+
+Everything happens in **AI Models** in the header:
+
+1. **Install Claude CLI.** This button runs the official installer (`curl -fsSL https://claude.ai/install.sh | bash`) on the server. The CLI lands in `~/.local/bin/claude`, which the backend finds even if that folder isn't on its `PATH`.
+2. **Connect Claude account.** The server starts `claude auth login` and a Claude sign-in tab opens. Sign in, click **Authorize**, then paste the code Claude shows into the dashboard and click **Finish connecting**. This is the headless sign-in flow from the Claude Code docs. One paste is needed because Claude's sign-in page can't redirect back to your server.
+3. The card then shows **Connected**, with your email, plan and sign-in expiry. **Disconnect** runs `claude auth logout`.
+
+The login is stored by the CLI in `~/.claude` of the user that runs uvicorn, and the worker's `claude -p` runs use it. If `ANTHROPIC_API_KEY` is set in the server environment, the CLI bills that key instead of your subscription; the card warns about this. No `.env` changes are needed.
 
 ## Getting started (local)
 
@@ -260,6 +269,11 @@ All routes are prefixed with `/api` and require `x-api-key` when `API_SECRET` is
 | `GET`    | `/changes`                             | `{ version }`: a hash that changes whenever dashboard data changes |
 | `GET`    | `/ai/status`                           | CLI status (`claude`, `agy`), default provider, model names, AI rules |
 | `POST`   | `/ai/config`                           | `{ default_ai_provider, claude_model_name?, gemini_model_name?, ai_rules? }` |
+| `POST`   | `/ai/claude/install`                   | Run the official Claude CLI installer on the server     |
+| `POST`   | `/ai/claude/login/start`               | Start `claude auth login`; returns `{ url }` to open     |
+| `POST`   | `/ai/claude/login/complete`            | `{ code }`: finish signing in with the code from the browser |
+| `POST`   | `/ai/claude/login/cancel`              | Abandon a sign-in in progress                            |
+| `POST`   | `/ai/claude/logout`                    | `claude auth logout`                                     |
 | `GET`    | `/github/status`                       | Connection status, username, avatar                      |
 | `POST`   | `/github/connect`                      | `{ token }`: verify and store the default PAT            |
 | `GET`    | `/github/repos`                        | Repositories the PAT can access                          |

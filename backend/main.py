@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import ai_runner
+import claude_auth
 import db
 import github_service as gh
 from worker import IssueWorker
@@ -237,6 +238,10 @@ class AiConfigBody(BaseModel):
     ai_rules: str | None = None
 
 
+class ClaudeLoginCodeBody(BaseModel):
+    code: str
+
+
 class ReorderQueueBody(BaseModel):
     ordered_ids: list[int]
 
@@ -276,6 +281,7 @@ async def api_ai_status():
         "gemini_model_name": db.get_setting("gemini_model_name", ""),
         "ai_rules": db.get_setting("ai_rules", "") or ai_runner.DEFAULT_AI_RULES,
         "default_ai_rules": ai_runner.DEFAULT_AI_RULES,
+        "claude_install_command": claude_auth.INSTALL_COMMAND,
     }
 
 
@@ -294,6 +300,49 @@ async def api_ai_config(body: AiConfigBody):
         rules = body.ai_rules.strip()
         # Saving the built-in rules (or nothing) stores "", i.e. "use the default".
         db.set_setting("ai_rules", "" if rules == ai_runner.DEFAULT_AI_RULES.strip() else rules)
+    return await api_ai_status()
+
+
+# ---- Claude CLI: install + "Connect Claude" sign-in -------------------------
+
+@app.post("/api/ai/claude/install")
+async def api_claude_install():
+    try:
+        result = await asyncio.to_thread(claude_auth.install_cli)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {**result, "status": await api_ai_status()}
+
+
+@app.post("/api/ai/claude/login/start")
+async def api_claude_login_start():
+    """Starts `claude auth login`; returns the URL to open in your browser."""
+    try:
+        return await claude_auth.start_login()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/ai/claude/login/complete")
+async def api_claude_login_complete(body: ClaudeLoginCodeBody):
+    """Sends the code shown after signing in to the waiting CLI."""
+    try:
+        auth = await claude_auth.complete_login(body.code)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"auth": auth, "status": await api_ai_status()}
+
+
+@app.post("/api/ai/claude/login/cancel")
+async def api_claude_login_cancel():
+    await claude_auth.cancel_login()
+    return {"ok": True}
+
+
+@app.post("/api/ai/claude/logout")
+async def api_claude_logout():
+    await claude_auth.cancel_login()
+    await claude_auth.logout()
     return await api_ai_status()
 
 

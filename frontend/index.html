@@ -311,6 +311,7 @@
             </button>
           </div>
           <div id="aiCliStatus" class="grid grid-cols-1 gap-3 sm:grid-cols-2"></div>
+          <div id="claudeConnectPanel" class="mt-3 hidden"></div>
         </section>
 
         <section>
@@ -635,6 +636,7 @@
     }
     function openModal(id) { showOverlay(id, true); }
     function closeModal(id) {
+      if (id === 'aiModal' && claudeLoginUrl) cancelClaudeLogin(true);
       showOverlay(id, false);
       resetPasswordFields(document.getElementById(id));
     }
@@ -1000,23 +1002,193 @@
       chip.textContent = providerLabel(aiStatus.default_ai_provider);
     }
 
+    const CARD_TONES = {
+      ok: 'border-emerald-200 bg-emerald-50/60 dark:border-emerald-500/30 dark:bg-emerald-500/10',
+      warn: 'border-amber-200 bg-amber-50/60 dark:border-amber-500/30 dark:bg-amber-500/10',
+      bad: 'border-rose-200 bg-rose-50/60 dark:border-rose-500/30 dark:bg-rose-500/10',
+    };
+    const CHIP_TONES = {
+      ok: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300',
+      warn: 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300',
+      bad: 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300',
+    };
+
     function cliCard(key, info) {
-      const ok = info && info.installed;
-      const icon = key === 'gemini' ? 'gem' : 'sparkles';
+      const installed = info && info.installed;
+      const isClaude = key === 'claude';
+      const auth = (info && info.auth) || {};
+      // Claude also needs to be signed in; Gemini only reports whether it is installed.
+      const state = !installed ? 'bad' : (isClaude && !auth.logged_in ? 'warn' : 'ok');
+      const chip = !installed ? ['circle-x', 'Not installed']
+        : isClaude ? (auth.logged_in ? ['circle-check', 'Connected'] : ['plug-zap', 'Not connected'])
+        : ['circle-check', 'Installed'];
+      const busy = isClaude && claudeBusy;
+
+      let body;
+      if (!installed && isClaude) {
+        body = `
+          <p class="text-xs muted">The Claude CLI isn't installed on your server yet.</p>
+          <button onclick="installClaude()" ${busy ? 'disabled' : ''} class="btn-primary btn-sm mt-3 w-full">
+            <i data-lucide="${busy === 'install' ? 'loader-circle' : 'download'}" class="h-3.5 w-3.5 ${busy === 'install' ? 'animate-spin' : ''}"></i>
+            ${busy === 'install' ? 'Installing… (can take a minute)' : 'Install Claude CLI'}
+          </button>
+          <p class="mt-2 text-[11px] muted">Or run on the VPS: <code class="break-all">${esc(aiStatus.claude_install_command || '')}</code></p>`;
+      } else if (!installed) {
+        body = `<p class="text-xs muted">Install the <code>agy</code> CLI on the VPS to use this model.</p>`;
+      } else if (isClaude && !auth.logged_in) {
+        body = `
+          <div class="truncate font-mono text-[11px] muted" title="${esc(info.binary)}">${esc(info.version || '')}</div>
+          <p class="mt-1.5 text-xs muted">Sign in with your Claude account so the AI can work on your issues.</p>
+          <button onclick="connectClaude()" ${busy ? 'disabled' : ''} class="btn-primary btn-sm mt-3 w-full">
+            <i data-lucide="${busy === 'start' ? 'loader-circle' : 'log-in'}" class="h-3.5 w-3.5 ${busy === 'start' ? 'animate-spin' : ''}"></i>
+            Connect Claude account
+          </button>`;
+      } else if (isClaude) {
+        const until = auth.expires_at ? new Date(auth.expires_at) : null;
+        body = `
+          <div class="space-y-0.5 text-xs">
+            ${auth.email ? `<div class="flex items-center gap-1.5 truncate font-medium"><i data-lucide="user-round" class="h-3.5 w-3.5 shrink-0"></i>${esc(auth.email)}</div>` : ''}
+            <div class="muted">${esc([auth.subscription && auth.subscription.toUpperCase() + ' plan', until && !isNaN(until) ? 'until ' + until.toLocaleDateString() : ''].filter(Boolean).join(' · '))}</div>
+            <div class="truncate font-mono text-[11px] muted" title="${esc(info.binary)}">${esc(info.version || '')}</div>
+          </div>
+          <button onclick="disconnectClaude()" ${busy ? 'disabled' : ''} class="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 hover:underline dark:text-rose-400">
+            <i data-lucide="log-out" class="h-3 w-3"></i> Disconnect
+          </button>`;
+      } else {
+        body = `<div class="space-y-0.5 font-mono text-[11px] muted">
+          <div class="truncate" title="${esc(info.version)}">${esc(info.version || 'installed')}</div>
+          <div class="truncate" title="${esc(info.binary)}">${esc(info.binary)}</div></div>`;
+      }
+      const keyWarning = isClaude && auth.api_key_env_set ? `
+        <p class="mt-2 flex items-start gap-1 text-[11px] text-amber-700 dark:text-amber-300">
+          <i data-lucide="triangle-alert" class="mt-0.5 h-3 w-3 shrink-0"></i>
+          ANTHROPIC_API_KEY is set on the server, so runs bill that API key instead of your subscription.
+        </p>` : '';
+
       return `
-        <div class="rounded-xl border p-3.5 ${ok ? 'border-emerald-200 bg-emerald-50/60 dark:border-emerald-500/30 dark:bg-emerald-500/10' : 'border-rose-200 bg-rose-50/60 dark:border-rose-500/30 dark:bg-rose-500/10'}">
-          <div class="flex items-center justify-between gap-2">
-            <span class="flex items-center gap-1.5 text-sm font-semibold"><i data-lucide="${icon}" class="h-4 w-4"></i>${esc((info && info.label) || key)}</span>
-            <span class="chip ${ok ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'}">
-              <i data-lucide="${ok ? 'circle-check' : 'circle-x'}" class="h-3 w-3"></i>${ok ? 'Installed' : 'Not found'}
-            </span>
+        <div class="rounded-xl border p-3.5 ${CARD_TONES[state]}">
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <span class="flex min-w-0 items-center gap-1.5 text-sm font-semibold"><i data-lucide="${isClaude ? 'sparkles' : 'gem'}" class="h-4 w-4 shrink-0"></i><span class="truncate">${esc((info && info.label) || key)}</span></span>
+            <span class="chip shrink-0 ${CHIP_TONES[state]}"><i data-lucide="${chip[0]}" class="h-3 w-3"></i>${chip[1]}</span>
           </div>
-          <div class="mt-2 space-y-0.5 font-mono text-[11px] muted">
-            ${ok
-              ? `<div class="truncate" title="${esc(info.version)}">${esc(info.version || 'installed')}</div><div class="truncate" title="${esc(info.binary)}">${esc(info.binary)}</div>`
-              : `<div>Install the <code>${key === 'gemini' ? 'agy' : 'claude'}</code> CLI on the VPS to use this model.</div>`}
-          </div>
+          ${body}${keyWarning}
         </div>`;
+    }
+
+    function renderCliCards() {
+      if (!aiStatus) return;
+      document.getElementById('aiCliStatus').innerHTML = cliCard('claude', aiStatus.cli.claude) + cliCard('gemini', aiStatus.cli.gemini);
+      renderClaudeConnectPanel();
+      refreshIcons();
+    }
+
+    // ---- Connect Claude (sign in on the server's CLI) ---------------------------
+    // 1. The server starts `claude auth login` and returns a sign-in link.
+    // 2. That link opens in a new tab; you sign in to Claude and approve access.
+    // 3. Claude shows a code; you paste it here and the server finishes signing in.
+    let claudeBusy = '';          // '', 'install', 'start', 'finish', 'logout'
+    let claudeLoginUrl = '';
+
+    function renderClaudeConnectPanel() {
+      const panel = document.getElementById('claudeConnectPanel');
+      if (!claudeLoginUrl) { panel.classList.add('hidden'); panel.innerHTML = ''; return; }
+      panel.classList.remove('hidden');
+      panel.innerHTML = `
+        <div class="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 dark:border-indigo-500/30 dark:bg-indigo-500/10">
+          <div class="mb-3 flex items-center gap-2 text-sm font-semibold text-indigo-800 dark:text-indigo-200">
+            <i data-lucide="log-in" class="h-4 w-4"></i> Connect your Claude account
+          </div>
+          <ol class="space-y-3 text-sm">
+            <li class="flex gap-2.5">
+              <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">1</span>
+              <div class="min-w-0">
+                Sign in with your Claude account in the tab that opened and click <strong>Authorize</strong>.
+                <a href="${esc(claudeLoginUrl)}" target="_blank" rel="noopener" class="mt-1 flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+                  <i data-lucide="external-link" class="h-3 w-3"></i> No tab opened? Open the sign-in page
+                </a>
+              </div>
+            </li>
+            <li class="flex gap-2.5">
+              <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">2</span>
+              <div class="min-w-0 flex-1">
+                Copy the code Claude shows you and paste it here:
+                <div class="mt-2 flex flex-col gap-2 sm:flex-row">
+                  <input id="claudeLoginCode" type="text" autocomplete="off" spellcheck="false" placeholder="Paste the code…"
+                    onkeydown="if (event.key === 'Enter') finishClaudeLogin()" class="input font-mono text-xs" />
+                  <button onclick="finishClaudeLogin()" ${claudeBusy === 'finish' ? 'disabled' : ''} class="btn-primary shrink-0">
+                    <i data-lucide="${claudeBusy === 'finish' ? 'loader-circle' : 'check'}" class="h-4 w-4 ${claudeBusy === 'finish' ? 'animate-spin' : ''}"></i>
+                    ${claudeBusy === 'finish' ? 'Connecting…' : 'Finish connecting'}
+                  </button>
+                </div>
+              </div>
+            </li>
+          </ol>
+          <button onclick="cancelClaudeLogin()" class="mt-3 text-xs font-medium text-slate-500 hover:underline dark:text-slate-400">Cancel</button>
+        </div>`;
+    }
+
+    async function connectClaude() {
+      // Open the tab now, while we're still inside the click, so pop-up blockers allow it.
+      const tab = window.open('about:blank', '_blank');
+      claudeBusy = 'start'; renderCliCards();
+      try {
+        const res = await api('/api/ai/claude/login/start', { method: 'POST' });
+        claudeLoginUrl = res.url;
+        if (tab) { tab.opener = null; tab.location.href = res.url; }
+        claudeBusy = ''; renderCliCards();
+        setTimeout(() => {
+          document.getElementById('claudeConnectPanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          document.getElementById('claudeLoginCode')?.focus({ preventScroll: true });
+        }, 50);
+      } catch (e) {
+        if (tab) tab.close();
+        claudeBusy = ''; renderCliCards();
+        toast(e.message);
+      }
+    }
+
+    async function finishClaudeLogin() {
+      const code = (document.getElementById('claudeLoginCode')?.value || '').trim();
+      if (!code) return toast('Paste the code shown after you signed in');
+      claudeBusy = 'finish'; renderCliCards();
+      try {
+        const res = await api('/api/ai/claude/login/complete', { method: 'POST', body: JSON.stringify({ code }) });
+        aiStatus = res.status;
+        claudeLoginUrl = '';
+        toast(`Claude connected${res.auth.email ? ' as ' + res.auth.email : ''}`);
+      } catch (e) {
+        // The server ends the sign-in after a wrong code, so start over cleanly.
+        claudeLoginUrl = '';
+        toast(e.message);
+      } finally {
+        claudeBusy = ''; renderCliCards();
+      }
+    }
+
+    async function cancelClaudeLogin(silent) {
+      claudeLoginUrl = '';
+      renderCliCards();
+      try { await api('/api/ai/claude/login/cancel', { method: 'POST' }); } catch (e) { if (!silent) toast(e.message); }
+    }
+
+    async function installClaude() {
+      claudeBusy = 'install'; renderCliCards();
+      try {
+        const res = await api('/api/ai/claude/install', { method: 'POST' });
+        aiStatus = res.status;
+        toast('Claude CLI installed — now connect your account');
+      } catch (e) { toast(e.message); }
+      finally { claudeBusy = ''; renderCliCards(); }
+    }
+
+    async function disconnectClaude() {
+      if (!confirm('Disconnect your Claude account from the server? Queued AI tasks that use Claude will fail until you connect again.')) return;
+      claudeBusy = 'logout'; renderCliCards();
+      try {
+        aiStatus = await api('/api/ai/claude/logout', { method: 'POST' });
+        toast('Claude disconnected');
+      } catch (e) { toast(e.message); }
+      finally { claudeBusy = ''; renderCliCards(); }
     }
 
     async function loadAiStatus(fillForm = false) {
@@ -1027,7 +1199,7 @@
       aiStatus = await api('/api/ai/status');
       renderAiDefaultChip();
       if (!fillForm) return;
-      document.getElementById('aiCliStatus').innerHTML = cliCard('claude', aiStatus.cli.claude) + cliCard('gemini', aiStatus.cli.gemini);
+      renderCliCards();
       document.querySelectorAll('input[name="aiDefaultProvider"]').forEach(r => { r.checked = r.value === aiStatus.default_ai_provider; });
       document.getElementById('aiClaudeModel').value = aiStatus.claude_model_name || '';
       document.getElementById('aiGeminiModel').value = aiStatus.gemini_model_name || '';
