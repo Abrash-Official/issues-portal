@@ -28,6 +28,7 @@ class IssueWorker:
         self._job_task: asyncio.Task | None = None
         self._job_issue_id: int | None = None
         self._stop_requested = False
+        self._continue_from: dict | None = None
 
     def stop_issue(self, issue_row_id: int) -> bool:
         """Stop the AI if it is working on this issue right now."""
@@ -127,7 +128,7 @@ class IssueWorker:
         """Comments, images, earlier attempts and related history for the prompt."""
         comments: list[dict] = []
         issue_images: list[str] = []
-        if token:
+        if token and issue["issue_number"] > 0:  # tasks you typed in have nothing on GitHub
             try:
                 comments = await gh.fetch_issue_comments(
                     repo["github_owner"], repo["github_repo"], issue["issue_number"], token
@@ -142,7 +143,8 @@ class IssueWorker:
             except Exception:
                 issue_images = []
         note_images = [p for p in json.loads(job.get("attachments_json") or "[]") if p]
-        previous = [r for r in db.get_ai_runs(issue["id"], limit=4) if r["status"] != "RUNNING"][:3]
+        # Earlier attempts, oldest first in the prompt (the run just created is RUNNING).
+        previous = [r for r in db.get_ai_runs(issue["id"], limit=5) if r["status"] != "RUNNING"][:3]
         history = db.search_history(repo["id"], issue["issue_number"], issue.get("title") or "")
         context = {
             "instructions": (job.get("user_prompt") or "").strip(),
@@ -151,6 +153,7 @@ class IssueWorker:
             "previous_runs": previous,
             "history": history,
             "linked_prs": issue.get("linked_prs") or [],
+            "continue_from": self._continue_from,
         }
         bits = []
         if issue_images:
@@ -159,6 +162,8 @@ class IssueWorker:
             bits.append(f"{len(note_images)} image(s) you attached")
         if context["instructions"]:
             bits.append("your instructions")
+        if self._continue_from:
+            bits.append("follow-up on the previous changes")
         if previous:
             bits.append(f"{len(previous)} earlier attempt(s)")
         if history:
@@ -171,6 +176,12 @@ class IssueWorker:
         return comments, context, folders
 
     async def _run_job(self, job: dict, issue: dict, repo: dict) -> None:
+        # A follow-up continues from the last result instead of starting over.
+        self._continue_from = None
+        if job.get("job_type") == "FOLLOW_UP":
+            last = next((r for r in db.get_ai_runs(issue["id"], limit=3)
+                         if r["status"] in ("READY_FOR_REVIEW", "NEEDS_INPUT")), None)
+            self._continue_from = last
         provider = self._resolve_provider(job, repo)
         model_name = (job.get("ai_model") or "").strip() or db.get_setting(f"{provider}_model_name", "")
         effort = (job.get("ai_effort") or "").strip() or db.get_setting(f"{provider}_effort", "")
@@ -198,14 +209,24 @@ class IssueWorker:
             await _activity("Preparing a clean branch")
             # git_ops uses blocking subprocess calls: run them in a thread so the API
             # and live sync keep responding while git works.
-            branch = await asyncio.to_thread(
-                git_ops.ensure_clean_issue_branch,
-                repo["local_path"],
-                repo["default_branch"],
-                issue["issue_number"],
-                token,
-            )
-            await _log(f"Checked out clean branch: {branch}")
+            cont = self._continue_from
+            if cont:
+                db.set_ai_run_status(cont["id"], "CONTINUED")
+                branch = await asyncio.to_thread(
+                    git_ops.prepare_followup_branch,
+                    repo["local_path"], repo["default_branch"], issue["issue_number"], token,
+                    bool(cont.get("committed")), cont.get("diff_text") or "",
+                )
+                await _log(f"Continuing on {branch} with the previous changes")
+            else:
+                branch = await asyncio.to_thread(
+                    git_ops.ensure_clean_issue_branch,
+                    repo["local_path"],
+                    repo["default_branch"],
+                    issue["issue_number"],
+                    token,
+                )
+                await _log(f"Checked out clean branch: {branch}")
 
             await _activity("Collecting the issue, images and history")
             comments, context, folders = await self._gather_context(job, issue, repo, token, _log)
@@ -245,12 +266,20 @@ class IssueWorker:
                 await _log("Not committed (Allow local add & commit is off): the changes are kept only as the diff below")
             db.set_ai_run_options(run_id, committed=int(bool(git_result.get("committed"))), pushed=int(bool(git_result.get("pushed"))))
 
-            final_status = "NEEDS_INPUT" if (result["needs_input"] or not git_result["has_changes"]) else "READY_FOR_REVIEW"
+            diff = git_result["diff"]
+            committed = bool(git_result.get("committed"))
+            has_changes = git_result["has_changes"]
+            if cont and not has_changes and cont.get("committed"):
+                # Nothing new this time: the earlier commit is still the result.
+                diff = await asyncio.to_thread(git_ops.branch_diff, repo["local_path"], repo["default_branch"])
+                committed, has_changes = True, bool(diff)
+                db.set_ai_run_options(run_id, committed=1, pushed=int(bool(cont.get("pushed"))))
+            final_status = "NEEDS_INPUT" if (result["needs_input"] or not has_changes) else "READY_FOR_REVIEW"
             db.finish_ai_run(
                 run_id=run_id,
                 status=final_status,
-                branch_name=branch if git_result.get("committed") else "",
-                diff_text=git_result["diff"],
+                branch_name=branch if committed else "",
+                diff_text=diff,
                 summary_text=result["output"][-6000:],
             )
             db.finish_queue_job(job["id"], issue["id"], final_status)
@@ -258,12 +287,28 @@ class IssueWorker:
             if not self._stop_requested:
                 raise  # server shutdown: recover_interrupted_jobs re-queues it on restart
             await _log("■ Stopped by you. Changes from this run were thrown away.")
+            cont = self._continue_from
             if branch:
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
+                    if cont:  # keep the earlier result's branch, drop only this run's edits
+                        await asyncio.to_thread(git_ops.reset_worktree, repo["local_path"])
+                    else:
+                        await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
             db.finish_ai_run(run_id=run_id, status="CANCELLED", branch_name="", diff_text="", summary_text="Stopped by you before it finished.")
-            db.finish_queue_job(job["id"], issue["id"], "CANCELLED")
+            self._restore_previous(job, issue, "CANCELLED")
         except Exception as exc:
             await _log(f"ERROR: {exc}")
             db.finish_ai_run(run_id=run_id, status="FAILED", branch_name="", diff_text="", summary_text=str(exc))
-            db.finish_queue_job(job["id"], issue["id"], "NEEDS_INPUT")
+            if self._continue_from:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(git_ops.reset_worktree, repo["local_path"])
+            self._restore_previous(job, issue, "NEEDS_INPUT")
+
+    def _restore_previous(self, job: dict, issue: dict, fallback_status: str) -> None:
+        """A follow-up that failed or was stopped leaves the earlier result as it was."""
+        cont = self._continue_from
+        if cont:
+            db.set_ai_run_status(cont["id"], cont["status"])
+            db.finish_queue_job(job["id"], issue["id"], cont["status"])
+        else:
+            db.finish_queue_job(job["id"], issue["id"], fallback_status)

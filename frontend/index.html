@@ -231,9 +231,13 @@
         </div>
 
         <div class="grid grid-cols-2 gap-2 sm:flex sm:items-center">
-          <button onclick="openRepoSettings(activeRepo.id)" class="btn-outline">
+          <button onclick="openRepoSettings(activeRepo.id)" class="btn-outline col-span-2 sm:col-span-1">
             <i data-lucide="shield-check" class="h-4 w-4"></i>
             <span>Restrictions</span>
+          </button>
+          <button onclick="openTaskModal()" class="btn-outline" title="Give the AI a job that isn't a GitHub issue">
+            <i data-lucide="wand-sparkles" class="h-4 w-4"></i>
+            <span>New AI task</span>
           </button>
           <button id="syncRepoBtn" onclick="syncActiveRepo()" class="btn-primary">
             <i data-lucide="refresh-cw" class="h-4 w-4"></i>
@@ -430,6 +434,20 @@
   </div>
 
   <!-- ADD / EDIT REPO MODAL -->
+  <!-- New AI task: a job for the AI that isn't a GitHub issue -->
+  <div id="taskModal" class="fixed inset-0 z-50 hidden items-end justify-center bg-slate-900/50 backdrop-blur-sm sm:items-center sm:p-4">
+    <div class="anim-sheet flex max-h-[92vh] w-full max-w-xl flex-col rounded-t-2xl bg-white shadow-2xl dark:bg-slate-800 sm:rounded-2xl">
+      <div class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-700">
+        <div class="min-w-0">
+          <h3 class="truncate text-base font-semibold">New AI task</h3>
+          <p id="taskModalRepo" class="truncate text-xs muted"></p>
+        </div>
+        <button onclick="closeModal('taskModal')" title="Close" class="btn-icon btn-sm shrink-0"><i data-lucide="x" class="h-4 w-4"></i></button>
+      </div>
+      <div id="taskModalBody" class="scroll-thin flex-1 overflow-y-auto p-5"></div>
+    </div>
+  </div>
+
   <div id="repoModal" class="fixed inset-0 z-50 hidden items-end justify-center bg-slate-900/50 backdrop-blur-sm sm:items-center sm:p-4">
     <div class="anim-sheet flex max-h-[92vh] w-full max-w-xl flex-col rounded-t-2xl bg-white shadow-2xl dark:bg-slate-800 sm:rounded-2xl">
       <div class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-700">
@@ -694,7 +712,7 @@
 
     // Lock page scroll while any overlay is open.
     function syncScrollLock() {
-      const open = ['githubModal', 'repoModal', 'aiModal', 'queueDrawer', 'issueDrawer']
+      const open = ['githubModal', 'repoModal', 'aiModal', 'taskModal', 'queueDrawer', 'issueDrawer']
         .some(id => !document.getElementById(id).classList.contains('hidden'));
       document.body.classList.toggle('overflow-hidden', open);
     }
@@ -977,7 +995,7 @@
         if (filterTab === 'pr' && !activePrs(iss).length) return false;
         if (labelSel && !(iss.labels || []).some(l => l.name === labelSel)) return false;
         if (q) {
-          const hay = `#${iss.issue_number} ${iss.title} ${(iss.assignees || []).map(a => a.login).join(' ')}`.toLowerCase();
+          const hay = `${issueRef(iss)} ${iss.title} ${(iss.assignees || []).map(a => a.login).join(' ')}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -985,13 +1003,15 @@
 
       renderIssueStats();
       document.getElementById('issuesCountSummary').innerHTML =
-        `<i data-lucide="circle-dot" class="h-3.5 w-3.5 text-emerald-500"></i>${filtered.length} of ${activeIssues.length} open issues`;
+        `<i data-lucide="circle-dot" class="h-3.5 w-3.5 text-emerald-500"></i>${filtered.length} of ${activeIssues.length} open issues &amp; tasks`;
       const list = document.getElementById('issuesList');
       if (!filtered.length) {
         list.innerHTML = `
           <div class="flex flex-col items-center px-6 py-14 text-center">
             <i data-lucide="inbox" class="mb-3 h-8 w-8 text-slate-300 dark:text-slate-600"></i>
-            <p class="text-sm muted">No matching issues found.</p>
+            <p class="text-sm muted">${activeIssues.length ? 'No matching issues found.' : 'No open issues in this repo.'}</p>
+            <button onclick="openTaskModal()" class="btn-primary mt-4"><i data-lucide="wand-sparkles" class="h-4 w-4"></i>Give the AI a task</button>
+            <p class="mt-2 max-w-sm text-xs muted">Describe any change ("add a dark mode", "write tests for the login form") and the AI works on it like an issue.</p>
           </div>`;
         refreshIcons();
         return;
@@ -1027,7 +1047,9 @@
             <button onclick="issueAction(${iss.id}, 'pause')" class="btn-outline btn-sm" title="Keep it in the queue but skip it for now"><i data-lucide="pause" class="h-3.5 w-3.5"></i>Pause</button>
             <button onclick="issueAction(${iss.id}, 'cancel')" class="btn-danger btn-sm" title="Take it out of the AI queue (nothing on GitHub changes)"><i data-lucide="x" class="h-3.5 w-3.5"></i>Remove</button>`;
         } else {
-          actions = `<button onclick="openIssueDetail(${iss.id}, 'queue')" class="btn-primary btn-sm"><i data-lucide="sparkles" class="h-3.5 w-3.5"></i>Fix with AI</button>`;
+          actions = `
+            <button onclick="issueAction(${iss.id}, 'queue')" class="btn-primary btn-sm" title="Queue with the default AI, model and effort"><i data-lucide="sparkles" class="h-3.5 w-3.5"></i>Queue AI</button>
+            <button onclick="openIssueDetail(${iss.id}, 'queue')" class="btn-outline btn-sm" title="Queue with your own instructions, images, model or effort"><i data-lucide="message-square-plus" class="h-3.5 w-3.5"></i>With prompt…</button>`;
         }
 
         return `
@@ -1039,7 +1061,7 @@
                   <p class="break-words text-sm font-medium leading-snug hover:text-indigo-600 dark:hover:text-indigo-400">${esc(iss.title)}</p>
                   ${labelsHtml ? `<div class="flex flex-wrap gap-1.5">${labelsHtml}</div>` : ''}
                   <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs muted">
-                    <span>#${iss.issue_number} by ${esc(iss.author_login)}</span>
+                    ${isTask(iss) ? '<span class="chip bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200 dark:bg-indigo-500/10 dark:text-indigo-300 dark:ring-indigo-500/30"><i data-lucide="wand-sparkles" class="h-3 w-3"></i>' + esc(issueRef(iss)) + '</span>' : `<span>#${iss.issue_number} by ${esc(iss.author_login)}</span>`}
                     <span class="inline-flex items-center gap-1"><i data-lucide="message-square" class="h-3 w-3"></i>${iss.comments_count}</span>
                     ${statusChip(wf)}
                     ${(iss.linked_prs || []).map(prChip).join('')}
@@ -1335,6 +1357,7 @@
       FAILED: ['bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30', 'circle-x', 'Failed'],
       REJECTED: ['bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30', 'thumbs-down', 'Rejected by you'],
       CANCELLED: ['bg-slate-100 text-slate-600 ring-slate-200 dark:bg-slate-700/50 dark:text-slate-300 dark:ring-slate-600', 'square', 'Stopped by you'],
+      CONTINUED: ['bg-indigo-50 text-indigo-700 ring-indigo-200 dark:bg-indigo-500/10 dark:text-indigo-300 dark:ring-indigo-500/30', 'git-commit-horizontal', 'Continued'],
       INTERRUPTED: ['bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30', 'circle-pause', 'Interrupted'],
     };
 
@@ -1482,7 +1505,9 @@
                 ${JSON.parse(run.attachments_json || '[]').length ? `<div class="mt-1 muted">+ ${JSON.parse(run.attachments_json).length} image(s)</div>` : ''}
               </div>` : ''}
             ${run.summary_text && !running ? `<div>${summaryHtml(run.summary_text)}</div>` : ''}
-            ${getChangesHtml(run)}
+            ${run.status === 'RUNNING' ? '' : (drawerData && drawerData.result_run && drawerData.result_run.id !== run.id
+              ? `<div class="text-xs font-semibold muted">This run didn't finish. Your previous result is unchanged:</div>${getChangesHtml(drawerData.result_run)}`
+              : getChangesHtml(run))}
             <details ${running ? 'open' : ''} class="group">
               <summary class="flex cursor-pointer select-none items-center gap-1 text-[11px] font-semibold uppercase tracking-wider muted">
                 <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> ${running ? 'Live activity' : 'Activity log'}${steps ? ` · ${steps} steps` : ''}
@@ -1519,7 +1544,7 @@
       if (!box) return;
       const data = await api(`/api/issues/${issueId}?comments=false`);
       if (issueId !== openIssueId) return;
-      if (drawerData) Object.assign(drawerData, { ai_run: data.ai_run, earlier_runs: data.earlier_runs });
+      if (drawerData) Object.assign(drawerData, { ai_run: data.ai_run, earlier_runs: data.earlier_runs, result_run: data.result_run });
       const html = aiRunHtml(data.ai_run);
       if (box.dataset.last === html) return;
       const old = document.getElementById('aiRunLog');
@@ -1591,9 +1616,9 @@
       retry: { title: 'Reject these changes and try again', textLabel: 'What should the AI do differently? (optional)',
                placeholder: 'e.g. "Keep the old button colour", "The Reject button must also appear on the Arabic screen"… You can paste screenshots here.',
                submit: 'Reject & try again', icon: 'rotate-ccw' },
-      answer: { title: 'Reply to the AI and run it again', textLabel: 'Your answer / instructions',
-                placeholder: 'Answer its question or tell it what to do next. You can paste screenshots here.',
-                submit: 'Send & run again', icon: 'send' },
+      followup: { title: 'Ask the AI for more changes', textLabel: 'What should it change next?',
+                  placeholder: 'It keeps what it already did and continues from there. e.g. "Also hide the Edit button for Experts", or answer its question. Paste or drop screenshots here.',
+                  submit: 'Send to AI', icon: 'send' },
     };
 
     function aiFormHtml() {
@@ -1601,7 +1626,8 @@
       const provider = formProvider();
       const effortDef = (aiStatus && aiStatus[`${provider}_effort`]) || 'CLI default';
       return `
-        <div class="mt-3 space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 dark:border-indigo-500/30 dark:bg-indigo-500/10">
+        <div class="relative mt-3 space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 dark:border-indigo-500/30 dark:bg-indigo-500/10"
+          ondragenter="onImageDrag(event, this, true)" ondragover="onImageDrag(event, this, true)" ondragleave="onImageDrag(event, this, false)" ondrop="onImageDrop(event, this, aiForm, renderIssueActions)">
           <div class="flex items-center gap-2 text-sm font-semibold text-indigo-800 dark:text-indigo-200"><i data-lucide="${copy.icon}" class="h-4 w-4"></i>${copy.title}</div>
           <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <label class="block"><span class="field-label">AI</span>
@@ -1617,28 +1643,15 @@
           </div>
           <label class="block"><span class="field-label">${copy.textLabel}</span>
             <textarea id="aiFormText" rows="4" class="input" placeholder="${esc(copy.placeholder)}"
-              oninput="aiForm.text = this.value" onpaste="onAiFormPaste(event)">${esc(aiForm.text)}</textarea></label>
-          <div>
-            <div class="flex flex-wrap items-center gap-2">
-              ${aiForm.images.map((img, i) => `
-                <div class="group relative h-16 w-16 overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700">
-                  <img src="${img.data}" alt="${esc(img.name)}" class="h-full w-full object-cover" />
-                  <button onclick="aiForm.images.splice(${i}, 1); renderIssueActions()" title="Remove" class="absolute right-0.5 top-0.5 rounded-full bg-slate-900/70 p-0.5 text-white"><i data-lucide="x" class="h-3 w-3"></i></button>
-                </div>`).join('')}
-              ${aiForm.images.length < 6 ? `
-                <label class="flex h-16 cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-slate-300 px-3 text-xs muted hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-600">
-                  <i data-lucide="image-plus" class="h-4 w-4"></i> Add images
-                  <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" onchange="addAiFormImages(this.files); this.value = ''" />
-                </label>` : ''}
-            </div>
-            <p class="mt-1 text-[11px] muted">Up to 6 images (screenshots, mock-ups). The AI opens and looks at them. Images in the GitHub issue are given to it automatically.</p>
-          </div>
+              oninput="aiForm.text = this.value" onpaste="onImagePaste(event, aiForm, renderIssueActions)">${esc(aiForm.text)}</textarea></label>
+          ${imagePickerHtml(aiForm, 'aiForm', 'renderIssueActions')}
           <div class="flex flex-wrap items-center justify-end gap-2">
             <button onclick="aiForm.mode = ''; renderIssueActions()" class="btn-outline">Back</button>
-            <button onclick="submitAiForm()" ${aiForm.busy ? 'disabled' : ''} class="${aiForm.mode === 'queue' ? 'btn-primary' : 'btn bg-rose-600 text-white hover:bg-rose-500'}">
+            <button onclick="submitAiForm()" ${aiForm.busy ? 'disabled' : ''} class="${aiForm.mode === 'retry' ? 'btn bg-rose-600 text-white hover:bg-rose-500' : 'btn-primary'}">
               <i data-lucide="${aiForm.busy ? 'loader-circle' : copy.icon}" class="h-4 w-4 ${aiForm.busy ? 'animate-spin' : ''}"></i>${copy.submit}
             </button>
           </div>
+          ${dropOverlay()}
         </div>`;
     }
 
@@ -1650,7 +1663,7 @@
       const blocked = activePrs(iss).length > 0;
       const bar = (tone, icon, title, text, buttons) => `
         <div class="rounded-xl border p-4 ${tone}">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <div class="flex flex-col gap-3">
             <div class="flex min-w-0 flex-1 items-start gap-2.5">
               <i data-lucide="${icon}" class="mt-0.5 h-4 w-4 shrink-0 ${icon === 'loader-circle' ? 'animate-spin' : ''}"></i>
               <div class="min-w-0"><div class="text-sm font-semibold">${title}</div><div class="text-xs opacity-80">${text}</div></div>
@@ -1683,23 +1696,29 @@
           'pause', 'Paused in the queue', 'Resume puts it back in line. Remove takes it out of the queue.',
           btn('Resume', 'play', `issueAction(${id}, 'resume')`, 'btn-success') + btn('Remove from queue', 'x', `issueAction(${id}, 'cancel')`, 'btn-danger'));
       }
-      const hasResult = run && !['RUNNING', 'REJECTED', 'CANCELLED', 'INTERRUPTED'].includes(run.status);
-      if (st === 'READY_FOR_REVIEW' && hasResult) {
+      const result = drawerData.result_run;
+      if (st === 'READY_FOR_REVIEW' && result) {
         return bar('border-teal-200 bg-teal-50/70 text-teal-900 dark:border-teal-500/30 dark:bg-teal-500/10 dark:text-teal-100',
-          'clipboard-check', 'Review the AI\'s changes', 'Happy? Get the changes below and open a pull request. Not happy? Reject them, with or without new instructions.',
-          btn('Reject & try again', 'rotate-ccw', `openAiForm('retry')`, 'btn-outline') + btn('Reject', 'thumbs-down', `rejectAi(${id})`, 'btn-danger', 'Throw the changes away without running the AI again'));
+          'clipboard-check', 'Review the AI\'s changes',
+          'Happy? Get the changes below. Almost there? Ask for more changes: it builds on what it did. Not happy? Reject, with or without new instructions.',
+          btn('Ask for changes', 'message-square-plus', `openAiForm('followup')`, 'btn-primary', 'Keep these changes and tell the AI what to change next')
+          + btn('Reject & try again', 'rotate-ccw', `openAiForm('retry')`, 'btn-outline', 'Throw these changes away and start over with new instructions')
+          + btn('Reject', 'thumbs-down', `rejectAi(${id})`, 'btn-danger', 'Throw the changes away without running the AI again'));
       }
-      if (st === 'NEEDS_INPUT' && hasResult) {
-        const failed = run.status === 'FAILED';
+      if (st === 'NEEDS_INPUT' && result) {
         return bar('border-violet-200 bg-violet-50/70 text-violet-900 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-100',
-          failed ? 'circle-x' : 'message-circle-question',
-          failed ? 'The AI run failed' : 'The AI needs your input',
-          failed ? 'See the activity log below for the error, then try again.' : 'Read its question below, then reply. Dismiss throws its result away.',
-          btn(failed ? 'Try again' : 'Reply & run again', failed ? 'rotate-ccw' : 'send', `openAiForm('answer')`, 'btn-primary') + btn('Dismiss', 'x', `rejectAi(${id})`, 'btn-outline'));
+          'message-circle-question', 'The AI needs your input',
+          'Read its message below and reply: it continues from where it stopped. Dismiss throws its result away.',
+          btn('Reply', 'send', `openAiForm('followup')`, 'btn-primary') + btn('Start over…', 'rotate-ccw', `openAiForm('retry')`, 'btn-outline') + btn('Dismiss', 'x', `rejectAi(${id})`, 'btn-outline'));
       }
-      const label = { REJECTED: 'You rejected the AI\'s last attempt', CANCELLED: 'Not in the AI queue', OPEN: 'Not handled by the AI yet' }[st] || 'Ask the AI to fix this';
-      return bar(neutral, 'sparkles', label, 'Queue it for the AI. You can pick the model and effort and add instructions or screenshots.',
-        aiForm.mode ? '' : btn('Fix with AI…', 'sparkles', `openAiForm('queue')`, 'btn-primary'));
+      if (st === 'NEEDS_INPUT' && run && ['FAILED', 'INTERRUPTED'].includes(run.status)) {
+        return bar('border-rose-200 bg-rose-50/70 text-rose-900 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-100',
+          'circle-x', 'The AI run failed', 'See the activity log below for the error, then try again (you can add instructions).',
+          btn('Try again…', 'rotate-ccw', `openAiForm('retry')`, 'btn-primary') + btn('Dismiss', 'x', `rejectAi(${id})`, 'btn-outline'));
+      }
+      const label = { REJECTED: 'You rejected the AI\'s last attempt', CANCELLED: 'Not in the AI queue', OPEN: isTask(iss) ? 'Task not started' : 'Not handled by the AI yet' }[st] || 'Ask the AI to fix this';
+      return bar(neutral, 'sparkles', label, 'Queue AI uses the defaults. "With prompt" lets you add instructions and screenshots and pick the model and effort.',
+        btn('Queue AI', 'sparkles', `issueAction(${id}, 'queue')`, 'btn-primary') + btn('With prompt…', 'message-square-plus', `openAiForm('queue')`, 'btn-outline'));
     }
 
     function renderIssueActions() {
@@ -1715,6 +1734,9 @@
       setTimeout(() => document.getElementById('aiFormText')?.focus(), 30);
     }
 
+    // ---- Images for the AI: pick, paste or drag & drop ----------------------------
+    const MAX_AI_IMAGES = 6;
+
     // Shrink screenshots before upload (long side ≤ 1600 px) to keep requests small.
     async function imageToDataUrl(file) {
       const bitmap = await createImageBitmap(file);
@@ -1728,20 +1750,152 @@
       return canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.85);
     }
 
-    async function addAiFormImages(files) {
+    // `state` is a form object with an `images` array (aiForm, taskForm); `rerender` redraws it.
+    async function addImages(state, files, rerender) {
+      let skipped = 0;
       for (const file of Array.from(files || [])) {
-        if (!file.type.startsWith('image/')) continue;
-        if (aiForm.images.length >= 6) { toast('Up to 6 images'); break; }
-        try { aiForm.images.push({ name: file.name || 'pasted.png', data: await imageToDataUrl(file) }); }
+        if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) { skipped++; continue; }
+        if (state.images.length >= MAX_AI_IMAGES) { toast(`Up to ${MAX_AI_IMAGES} images`); break; }
+        try { state.images.push({ name: file.name || 'pasted.png', data: await imageToDataUrl(file) }); }
         catch (e) { toast(`Could not read ${file.name}`); }
       }
-      renderIssueActions();
+      if (skipped) toast('Only PNG, JPEG, GIF or WebP images can be added');
+      rerender();
     }
 
-    function onAiFormPaste(e) {
+    function onImagePaste(e, state, rerender) {
       const files = Array.from(e.clipboardData?.files || []).filter(f => f.type.startsWith('image/'));
-      if (files.length) { e.preventDefault(); addAiFormImages(files); }
+      if (files.length) { e.preventDefault(); addImages(state, files, rerender); }
     }
+
+    function onImageDrag(e, box, over) {
+      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+      e.preventDefault();
+      if (!over && box.contains(e.relatedTarget)) return;   // still inside the box
+      box.querySelector('[data-drop-overlay]')?.classList.toggle('hidden', !over);
+    }
+
+    function onImageDrop(e, box, state, rerender) {
+      e.preventDefault();
+      box.querySelector('[data-drop-overlay]')?.classList.add('hidden');
+      addImages(state, e.dataTransfer?.files, rerender);
+    }
+
+    function dropOverlay() {
+      return `<div data-drop-overlay class="pointer-events-none absolute inset-0 z-10 flex hidden items-center justify-center rounded-xl border-2 border-dashed border-indigo-500 bg-indigo-50/90 text-sm font-semibold text-indigo-700 dark:bg-indigo-950/80 dark:text-indigo-200">
+        <span class="flex items-center gap-2"><i data-lucide="image-down" class="h-5 w-5"></i>Drop images here</span></div>`;
+    }
+
+    // stateName / rerenderName are the global names used in the inline handlers.
+    function imagePickerHtml(state, stateName, rerenderName) {
+      return `
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            ${state.images.map((img, i) => `
+              <div class="relative h-16 w-16 overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700">
+                <img src="${img.data}" alt="${esc(img.name)}" class="h-full w-full object-cover" />
+                <button onclick="${stateName}.images.splice(${i}, 1); ${rerenderName}()" title="Remove" class="absolute right-0.5 top-0.5 rounded-full bg-slate-900/70 p-0.5 text-white"><i data-lucide="x" class="h-3 w-3"></i></button>
+              </div>`).join('')}
+            ${state.images.length < MAX_AI_IMAGES ? `
+              <label class="flex h-16 cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-slate-300 px-3 text-xs muted hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-600">
+                <i data-lucide="image-plus" class="h-4 w-4"></i> Add images
+                <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" onchange="addImages(${stateName}, this.files, ${rerenderName}); this.value = ''" />
+              </label>` : ''}
+          </div>
+          <p class="mt-1 text-[11px] muted">Drag &amp; drop, paste or pick up to ${MAX_AI_IMAGES} images (screenshots, mock-ups). The AI opens and looks at them.</p>
+        </div>`;
+    }
+
+    // ---- New AI task (no GitHub issue needed) -----------------------------------
+    let taskForm = newTaskForm();
+    function newTaskForm() { return { title: '', text: '', provider: '', model: '', effort: '', images: [], busy: false }; }
+
+    function openTaskModal() {
+      if (!activeRepo) return;
+      document.getElementById('taskModalRepo').textContent = `${activeRepo.github_owner}/${activeRepo.github_repo} · the AI works on its own branch (ai/task-N)`;
+      renderTaskModal();
+      openModal('taskModal');
+      setTimeout(() => document.getElementById('taskText')?.focus(), 50);
+    }
+
+    function taskModelOptions() {
+      const provider = taskForm.provider || effectiveProvider();
+      const models = (aiStatus && aiStatus.cli[provider] && aiStatus.cli[provider].models) || [];
+      const def = (aiStatus && aiStatus[`${provider}_model_name`]) || 'CLI default';
+      return `<option value="">Default (${esc(def)})</option>` + models.map(m =>
+        `<option value="${esc(m.id)}" ${m.id === taskForm.model ? 'selected' : ''}>${esc(m.label)}</option>`).join('');
+    }
+
+    function renderTaskModal() {
+      const provider = taskForm.provider || effectiveProvider();
+      const effortDef = (aiStatus && aiStatus[`${provider}_effort`]) || 'CLI default';
+      document.getElementById('taskModalBody').innerHTML = `
+        <div class="relative space-y-4 rounded-xl"
+          ondragenter="onImageDrag(event, this, true)" ondragover="onImageDrag(event, this, true)" ondragleave="onImageDrag(event, this, false)" ondrop="onImageDrop(event, this, taskForm, renderTaskModal)">
+          <label class="block"><span class="field-label">What should the AI do?</span>
+            <textarea id="taskText" rows="6" class="input" placeholder="e.g. Add a dark-mode toggle to the header. Keep the current colours for light mode. Paste or drop screenshots here."
+              oninput="taskForm.text = this.value" onpaste="onImagePaste(event, taskForm, renderTaskModal)">${esc(taskForm.text)}</textarea></label>
+          <label class="block"><span class="field-label">Short title (optional)</span>
+            <input class="input" maxlength="120" placeholder="Defaults to the first line" value="${esc(taskForm.title)}" oninput="taskForm.title = this.value" /></label>
+          ${imagePickerHtml(taskForm, 'taskForm', 'renderTaskModal')}
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <label class="block"><span class="field-label">AI</span>
+              <select class="input" onchange="taskForm.provider = this.value; taskForm.model = ''; renderTaskModal()">
+                <option value="" ${!taskForm.provider ? 'selected' : ''}>Default (${esc(providerLabel(effectiveProvider()))})</option>
+                <option value="claude" ${taskForm.provider === 'claude' ? 'selected' : ''}>Claude</option>
+                <option value="gemini" ${taskForm.provider === 'gemini' ? 'selected' : ''}>Gemini</option>
+              </select></label>
+            <label class="block"><span class="field-label">Model</span><select class="input" onchange="taskForm.model = this.value">${taskModelOptions()}</select></label>
+            <label class="block"><span class="field-label">Effort</span><select class="input" onchange="taskForm.effort = this.value">${effortOptions(taskForm.effort, `Default (${effortDef})`)}</select></label>
+          </div>
+          <div class="flex justify-end gap-2 border-t border-slate-200 pt-4 dark:border-slate-700">
+            <button onclick="closeModal('taskModal')" class="btn-outline">Cancel</button>
+            <button onclick="submitTask()" ${taskForm.busy ? 'disabled' : ''} class="btn-primary">
+              <i data-lucide="${taskForm.busy ? 'loader-circle' : 'sparkles'}" class="h-4 w-4 ${taskForm.busy ? 'animate-spin' : ''}"></i>Queue task
+            </button>
+          </div>
+          ${dropOverlay()}
+        </div>`;
+      refreshIcons();
+    }
+
+    async function submitTask() {
+      if (!taskForm.text.trim()) return toast('Describe what the AI should do');
+      taskForm.busy = true; renderTaskModal();
+      try {
+        const res = await api(`/api/repos/${activeRepo.id}/tasks`, {
+          method: 'POST',
+          body: JSON.stringify({
+            title: taskForm.title, prompt: taskForm.text, images: taskForm.images,
+            ai_provider: taskForm.provider, ai_model: taskForm.model, ai_effort: taskForm.effort,
+          }),
+        });
+        queueData = res.queue; renderQueue();
+        taskForm = newTaskForm();
+        closeModal('taskModal');
+        toast('Task added to the AI queue');
+        await openRepo(activeRepo.id);
+        openIssueDetail(res.issue.id);
+      } catch (e) {
+        taskForm.busy = false; renderTaskModal();
+        toast(e.message);
+      }
+    }
+
+    async function deleteTask(id) {
+      if (!confirm('Delete this task and its AI results? Its branch on the server is deleted too.')) return;
+      try {
+        const res = await api(`/api/issues/${id}/delete`, { method: 'POST' });
+        queueData = res.queue; renderQueue();
+        closeIssueDrawer();
+        toast('Task deleted');
+        if (activeRepo) openRepo(activeRepo.id);
+      } catch (e) { toast(e.message); }
+    }
+
+    function isTask(iss) { return (iss.issue_number || 0) < 0; }
+    function issueRef(iss) { return isTask(iss) ? `Task ${-iss.issue_number}` : `#${iss.issue_number}`; }
+    function patchName(iss) { return isTask(iss) ? `task-${-iss.issue_number}.patch` : `issue-${iss.issue_number}.patch`; }
 
     async function submitAiForm() {
       const id = drawerData.issue.id;
@@ -1750,14 +1904,18 @@
         instructions: aiForm.text, images: aiForm.images,
       };
       aiForm.busy = true; renderIssueActions();
-      const action = aiForm.mode === 'queue' ? 'queue' : 'reject';
+      const action = { queue: 'queue', followup: 'followup', retry: 'reject' }[aiForm.mode];
+      if (action === 'followup' && !aiForm.text.trim() && !aiForm.images.length) {
+        aiForm.busy = false; renderIssueActions();
+        return toast('Write what the AI should change');
+      }
       const res = await issueAction(id, action, action === 'reject' ? { ...body, retry: true, delete_remote: true } : body);
       if (res) aiForm = newAiForm(id); else aiForm.busy = false;
       renderIssueActions();
     }
 
     async function rejectAi(id) {
-      const run = drawerData && drawerData.ai_run;
+      const run = drawerData && (drawerData.result_run || drawerData.ai_run);
       const where = run && run.pushed ? ' Its branch is also deleted on GitHub.' : '';
       if (!confirm(`Throw away the AI's changes for this issue?${where} The issue is not closed; you can queue it again later.`)) return;
       await issueAction(id, 'reject', { retry: false, delete_remote: true });
@@ -1770,11 +1928,11 @@
 
     // ---- Getting the AI's changes onto your computer ----------------------------
     function downloadPatch() {
-      const run = drawerData.ai_run, iss = drawerData.issue;
+      const run = drawerData.result_run || drawerData.ai_run, iss = drawerData.issue;
       const blob = new Blob([run.diff_text.endsWith('\n') ? run.diff_text : run.diff_text + '\n'], { type: 'text/x-diff' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `issue-${iss.issue_number}.patch`;
+      a.download = patchName(iss);
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 2000);
     }
@@ -1796,8 +1954,8 @@
     function getChangesHtml(run) {
       if (!drawerData || !run || !run.diff_text || !['READY_FOR_REVIEW', 'NEEDS_INPUT'].includes(run.status)) return '';
       const iss = drawerData.issue, repo = drawerData.repo || {};
-      const branch = run.branch_name || `fix/issue-${iss.issue_number}`;
-      const patch = `issue-${iss.issue_number}.patch`;
+      const branch = run.branch_name || (isTask(iss) ? `ai/task-${-iss.issue_number}` : `fix/issue-${iss.issue_number}`);
+      const patch = patchName(iss);
       const dl = `<button onclick="downloadPatch()" class="btn-outline btn-sm"><i data-lucide="download" class="h-3.5 w-3.5"></i>Download .patch</button>`;
       let head, body;
       if (run.pushed) {
@@ -1852,7 +2010,7 @@
         drawerData = data;
         if (aiForm.issueId !== issueId) aiForm = newAiForm(issueId);
         if (openForm) aiForm.mode = openForm;
-        document.getElementById('detailTitle').textContent = `#${iss.issue_number} ${iss.title}`;
+        document.getElementById('detailTitle').textContent = `${issueRef(iss)} ${iss.title}`;
         const blocked = activePrs(iss).length > 0;
         const prsHtml = (iss.linked_prs || []).length ? `
           <div class="rounded-xl border border-fuchsia-200 bg-fuchsia-50/60 p-4 dark:border-fuchsia-500/30 dark:bg-fuchsia-500/10">
@@ -1889,9 +2047,10 @@
             <div class="flex flex-wrap items-center gap-2">
               ${statusChip(iss.workflow_status)}
               ${(iss.labels || []).map(labelChip).join('')}
+              ${isTask(iss) ? '<span class="chip bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300"><i data-lucide="wand-sparkles" class="h-3 w-3"></i>AI task (not on GitHub)</span>' : `
               <a href="${esc(iss.url)}" target="_blank" rel="noopener" class="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
                 Open on GitHub <i data-lucide="external-link" class="h-3 w-3"></i>
-              </a>
+              </a>`}
             </div>
           </div>
 
@@ -1902,16 +2061,20 @@
           <div id="aiRunSection">${aiRunHtml(data.ai_run)}</div>
 
           <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/50">
-            <div class="mb-2 text-xs font-semibold uppercase tracking-wider muted">Description</div>
+            <div class="mb-2 text-xs font-semibold uppercase tracking-wider muted">${isTask(iss) ? 'Task' : 'Description'}</div>
             <div class="md">${githubBodyHtml(iss.body_html, iss.body_text, 'No description provided.')}</div>
           </div>
 
+          ${isTask(iss) ? `
+          <div class="flex justify-end">
+            <button onclick="deleteTask(${iss.id})" ${iss.workflow_status === 'RUNNING' ? 'disabled title="Stop the AI first"' : ''} class="btn-danger btn-sm"><i data-lucide="trash-2" class="h-3.5 w-3.5"></i>Delete task</button>
+          </div>` : `
           <div class="space-y-3">
             <div class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider muted">
               <i data-lucide="messages-square" class="h-3.5 w-3.5"></i> GitHub comments (${data.comments.length})
             </div>
             ${commentsHtml}
-          </div>`;
+          </div>`}`;
         refreshIcons();
         scrollRunLogToEnd(true);
       } catch (e) {
@@ -2126,7 +2289,7 @@
              <div class="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
                <i data-lucide="loader-circle" class="h-3.5 w-3.5 animate-spin"></i> Currently running
              </div>
-             <div class="text-sm font-medium">${esc(queueData.active.repo_name)} #${queueData.active.issue_number}</div>
+             <div class="text-sm font-medium">${esc(queueData.active.repo_name)} ${esc(issueRef(queueData.active))}</div>
              <div class="mt-0.5 break-words text-xs muted">${esc(queueData.active.issue_title)}</div>
              ${queueData.active.activity ? `
                <div class="mt-2.5 flex items-start gap-1.5 rounded-lg bg-white/70 px-2.5 py-2 text-xs dark:bg-slate-900/40">
@@ -2148,7 +2311,7 @@
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-1.5 text-sm font-medium">
                   <span class="chip shrink-0 ${q.priority === 1 ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300'}">P${q.priority}</span>
-                  <span class="truncate">${esc(q.repo_name)} #${q.issue_number}</span>
+                  <span class="truncate">${esc(q.repo_name)} ${esc(issueRef(q))}</span>
                   ${q.ai_provider ? `<span class="chip shrink-0 bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">${esc(providerLabel(q.ai_provider))}</span>` : ''}
                 </div>
                 <div class="mt-1 truncate text-xs muted">${esc(q.issue_title)}</div>

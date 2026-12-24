@@ -49,13 +49,65 @@ def get_current_branch(repo_path: str) -> str:
     return out
 
 
+BOT_BRANCH_PREFIXES = ("fix/issue-", "ai/task-")
+
+
+def issue_branch_name(issue_number: int) -> str:
+    """fix/issue-<n> for GitHub issues; ai/task-<n> for tasks you typed in (stored
+    with negative numbers)."""
+    return f"ai/task-{-issue_number}" if issue_number < 0 else f"fix/issue-{issue_number}"
+
+
+def is_bot_branch(name: str) -> bool:
+    return name.startswith(BOT_BRANCH_PREFIXES) and name not in PROTECTED_BRANCHES
+
+
+def branch_diff(repo_path: str, default_branch: str) -> str:
+    """Everything the bot's branch changed compared with the default branch."""
+    _, out, _ = _run_git(repo_path, ["diff", f"origin/{default_branch}...HEAD"])
+    return out[:120000]
+
+
+def prepare_followup_branch(
+    repo_path: str, default_branch: str, issue_number: int, token: str,
+    previous_committed: bool, previous_diff: str,
+) -> str:
+    """Start a follow-up from the AI's previous result instead of from scratch:
+    check out its branch if it was committed, otherwise re-apply its diff on a clean branch."""
+    branch_name = issue_branch_name(issue_number)
+    code, _, _ = _run_git(repo_path, ["rev-parse", "--verify", f"refs/heads/{branch_name}"])
+    if previous_committed and code == 0:
+        code, _, err = _run_git(repo_path, [*_auth_args(token), "fetch", "origin", default_branch, "--prune"])
+        if code != 0:
+            raise RuntimeError(f"git fetch failed: {_redact(err, token)}")
+        _run_git(repo_path, ["reset", "--hard"])
+        _run_git(repo_path, ["clean", "-fd"])
+        code, _, err = _run_git(repo_path, ["checkout", branch_name])
+        if code != 0:
+            raise RuntimeError(f"Could not check out {branch_name}: {err}")
+        return branch_name
+    branch_name = ensure_clean_issue_branch(repo_path, default_branch, issue_number, token)
+    if previous_diff.strip():
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as fh:
+            fh.write(previous_diff if previous_diff.endswith("\n") else previous_diff + "\n")
+            patch = fh.name
+        try:
+            code, _, err = _run_git(repo_path, ["apply", "--whitespace=nowarn", patch])
+        finally:
+            Path(patch).unlink(missing_ok=True)
+        if code != 0:
+            raise RuntimeError(f"Could not re-apply the previous changes: {err[:300]}")
+    return branch_name
+
+
 def ensure_clean_issue_branch(
     repo_path: str, default_branch: str, issue_number: int, token: str = ""
 ) -> str:
     if not Path(repo_path).exists():
         raise RuntimeError(f"Repo path not found: {repo_path}")
 
-    branch_name = f"fix/issue-{issue_number}"
+    branch_name = issue_branch_name(issue_number)
     code, _, err = _run_git(repo_path, [*_auth_args(token), "fetch", "origin", default_branch, "--prune"])
     if code != 0:
         raise RuntimeError(f"git fetch failed: {_redact(err, token)}")
@@ -132,7 +184,7 @@ def commit_and_optionally_push(
         "GIT_COMMITTER_EMAIL": author_email,
     }
     clean_title = issue_title.replace('"', "'").strip()[:72]
-    commit_msg = f"fix: #{issue_number} {clean_title}"
+    commit_msg = f"fix: #{issue_number} {clean_title}" if issue_number > 0 else f"chore: AI task {-issue_number}: {clean_title}"
 
     code, _, err = _run_git(repo_path, ["commit", "-m", commit_msg], env=author_env)
     if code != 0:
@@ -146,6 +198,8 @@ def commit_and_optionally_push(
             raise RuntimeError(f"git push failed: {_redact(err, token)}")
         pushed = True
 
+    # Show everything on the branch (a follow-up builds on the earlier commit).
+    info["diff"] = branch_diff(repo_path, default_branch) or info["diff"]
     return {"committed": True, "pushed": pushed, "branch": current, **info}
 
 
@@ -159,7 +213,7 @@ def discard_branch(repo_path: str, default_branch: str, branch_name: str) -> Non
 
 def push_branch(repo_path: str, branch_name: str, token: str, github_owner: str, github_repo: str) -> None:
     """Push a local issue branch (committed earlier by the worker) to GitHub."""
-    if branch_name in PROTECTED_BRANCHES or not branch_name.startswith("fix/issue-"):
+    if not is_bot_branch(branch_name):
         raise RuntimeError(f"Refusing to push branch {branch_name}")
     code, _, err = _run_git(repo_path, ["rev-parse", "--verify", f"refs/heads/{branch_name}"])
     if code != 0:
@@ -174,9 +228,15 @@ def push_branch(repo_path: str, branch_name: str, token: str, github_owner: str,
 
 def delete_remote_branch(repo_path: str, branch_name: str, token: str, github_owner: str, github_repo: str) -> None:
     """Delete the bot's fix/issue-<n> branch on GitHub (used when you reject its work)."""
-    if branch_name in PROTECTED_BRANCHES or not branch_name.startswith("fix/issue-"):
+    if not is_bot_branch(branch_name):
         raise RuntimeError(f"Refusing to delete branch {branch_name}")
     remote_url = github_remote_url(github_owner, github_repo)
     code, _, err = _run_git(repo_path, [*_auth_args(token), "push", remote_url, "--delete", branch_name])
     if code != 0 and "remote ref does not exist" not in err:
         raise RuntimeError(f"Could not delete the branch on GitHub: {_redact(err, token)}")
+
+
+def reset_worktree(repo_path: str) -> None:
+    """Throw away uncommitted changes, keeping the current branch and its commits."""
+    _run_git(repo_path, ["reset", "--hard"])
+    _run_git(repo_path, ["clean", "-fd"])

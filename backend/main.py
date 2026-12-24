@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import re
 import shutil
 import time
@@ -553,7 +554,7 @@ async def api_issue_detail(issue_row_id: int, comments: bool = True):
     if not issue:
         raise HTTPException(status_code=404, detail="Issue not found")
     gh_comments = []
-    if comments:
+    if comments and issue["issue_number"] > 0:  # tasks you typed in aren't on GitHub
         repo = db.get_repo(issue["repo_id"], include_secret=True)
         token = db.get_repo_token(repo) if repo else ""
         if token:
@@ -572,6 +573,7 @@ async def api_issue_detail(issue_row_id: int, comments: bool = True):
         "issue": issue,
         "comments": gh_comments,
         "ai_run": runs[0] if runs else None,
+        "result_run": db.get_result_run(issue_row_id),
         "earlier_runs": [
             {k: r.get(k) for k in ("id", "provider", "model", "effort", "status", "started_at", "finished_at", "instructions")}
             for r in runs[1:]
@@ -628,11 +630,14 @@ async def _reject(issue_row_id: int, body: QueueIssueBody) -> dict:
     issue = db.get_issue(issue_row_id)
     if not issue:
         raise HTTPException(status_code=404, detail="Issue not found")
-    run = db.get_latest_ai_run(issue_row_id)
-    if not run or run["status"] in ("RUNNING", "REJECTED"):
+    run = db.get_result_run(issue_row_id)
+    latest = db.get_latest_ai_run(issue_row_id)
+    if not run and latest and latest["status"] in ("FAILED", "CANCELLED", "INTERRUPTED"):
+        run = latest  # "Dismiss" / "Try again" after a failed run
+    if not run:
         raise HTTPException(status_code=409, detail="There is no finished AI result to reject.")
     repo = db.get_repo(issue["repo_id"], include_secret=True)
-    branch = run.get("branch_name") or f"fix/issue-{issue['issue_number']}"
+    branch = run.get("branch_name") or git_ops.issue_branch_name(issue["issue_number"])
     notes = []
     async with _git_lock(repo["id"]):
         if run.get("pushed") and body.delete_remote:
@@ -653,9 +658,36 @@ async def _reject(issue_row_id: int, body: QueueIssueBody) -> dict:
     return {"notes": notes}
 
 
+def _follow_up(issue_row_id: int, body: QueueIssueBody | None) -> None:
+    """Ask the AI for more changes on top of its current result (keeps that result)."""
+    if not db.get_result_run(issue_row_id):
+        raise HTTPException(status_code=409, detail="There is no AI result to continue from. Queue it instead.")
+    _blocked_by_pr(issue_row_id)
+    opts = _queue_options(issue_row_id, body)
+    if not opts.get("user_prompt") and not opts.get("attachments"):
+        raise HTTPException(status_code=400, detail="Write what the AI should change (or attach an image).")
+    db.set_issue_workflow(issue_row_id, "queue", job_type="FOLLOW_UP", priority=1, **opts)
+
+
+async def _delete_task(issue_row_id: int) -> None:
+    issue = db.get_issue(issue_row_id)
+    if not issue or issue["issue_number"] >= 0:
+        raise HTTPException(status_code=400, detail="Only tasks you created here can be deleted (GitHub issues are closed on GitHub).")
+    if issue["workflow_status"] == "RUNNING":
+        raise HTTPException(status_code=409, detail="Stop the AI first.")
+    repo = db.get_repo(issue["repo_id"], include_secret=True)
+    async with _git_lock(repo["id"]):
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(
+                git_ops.discard_branch, repo["local_path"], repo["default_branch"],
+                git_ops.issue_branch_name(issue["issue_number"]),
+            )
+    db.delete_task(issue_row_id)
+
+
 async def _push(issue_row_id: int) -> dict:
     issue = db.get_issue(issue_row_id)
-    run = db.get_latest_ai_run(issue_row_id) if issue else None
+    run = db.get_result_run(issue_row_id) if issue else None
     if not run or not run.get("committed") or not run.get("branch_name"):
         raise HTTPException(status_code=409, detail="This AI result was not committed, so there is no branch to push. Download the patch instead.")
     repo = db.get_repo(issue["repo_id"], include_secret=True)
@@ -674,11 +706,38 @@ async def _push(issue_row_id: int) -> dict:
     return {"branch": run["branch_name"]}
 
 
+class NewTaskBody(QueueIssueBody):
+    title: str | None = None
+    prompt: str = ""
+
+
+@app.post("/api/repos/{repo_id}/tasks")
+async def api_create_task(repo_id: int, body: NewTaskBody):
+    """A job for the AI that isn't a GitHub issue ("add a dark mode", "write tests for X")."""
+    repo = db.get_repo(repo_id)
+    if not repo:
+        raise HTTPException(status_code=404, detail="Repo not found")
+    prompt = (body.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Describe the task for the AI.")
+    title = (body.title or "").strip() or prompt.splitlines()[0][:90]
+    issue_id = db.create_task(repo_id, title[:200], prompt[:20000])
+    try:
+        opts = _queue_options(issue_id, body)
+    except HTTPException:
+        db.delete_task(issue_id)
+        raise
+    opts.pop("user_prompt", None)  # the prompt is the task itself
+    ai_provider = opts.pop("ai_provider", None)
+    db.set_issue_workflow(issue_id, "queue", ai_provider=ai_provider, **opts)
+    return {"issue": db.get_issue(issue_id), "queue": db.list_queue()}
+
+
 @app.post("/api/issues/{issue_row_id}/{action}")
 async def api_issue_action(issue_row_id: int, action: str, body: QueueIssueBody | None = None):
     """queue | pause | cancel (remove from queue) | resume | stop (end a running AI)
     | reject (throw away the AI's result, optionally retry) | push (push its branch)."""
-    if action not in ("queue", "pause", "cancel", "resume", "stop", "reject", "push"):
+    if action not in ("queue", "pause", "cancel", "resume", "stop", "reject", "push", "followup", "delete"):
         raise HTTPException(status_code=400, detail="Unsupported action")
     extra = {}
     if action == "stop":
@@ -692,6 +751,12 @@ async def api_issue_action(issue_row_id: int, action: str, body: QueueIssueBody 
     elif action == "push":
         extra = await _push(issue_row_id)
         updated = db.get_issue(issue_row_id)
+    elif action == "followup":
+        _follow_up(issue_row_id, body)
+        updated = db.get_issue(issue_row_id)
+    elif action == "delete":
+        await _delete_task(issue_row_id)
+        return {"issue": None, "deleted": True, "queue": db.list_queue()}
     else:
         if action in ("queue", "resume"):
             _blocked_by_pr(issue_row_id)

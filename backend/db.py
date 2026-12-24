@@ -705,7 +705,7 @@ def sync_repo_issues(
 
         existing_open = conn.execute(
             "SELECT id, issue_number, workflow_status FROM issues "
-            "WHERE repo_id = ? AND gh_state = 'open'",
+            "WHERE repo_id = ? AND gh_state = 'open' AND issue_number > 0",  # tasks (< 0) aren't on GitHub
             (repo_id,),
         ).fetchall()
         for row in existing_open:
@@ -1044,13 +1044,65 @@ def reject_ai_run(run_id: int, issue_row_id: int) -> None:
         conn.close()
 
 
+def create_task(repo_id: int, title: str, prompt: str) -> int:
+    """A job you typed in yourself (no GitHub issue). Stored as an issue row with a
+    negative number: task 1 is -1, task 2 is -2, ..."""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT MIN(issue_number) AS n FROM issues WHERE repo_id = ? AND issue_number < 0", (repo_id,)
+        ).fetchone()
+        number = min(row["n"] or 0, 0) - 1
+        cur = conn.execute(
+            "INSERT INTO issues (repo_id, issue_number, title, url, body_text, gh_state, author_login, "
+            "gh_created_at, gh_updated_at, workflow_status, updated_at) "
+            "VALUES (?, ?, ?, '', ?, 'open', 'you', ?, ?, 'OPEN', ?)",
+            (repo_id, number, title, prompt, utc_now(), utc_now(), utc_now()),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def delete_task(issue_row_id: int) -> None:
+    conn = get_conn()
+    try:
+        conn.execute("DELETE FROM job_queue WHERE issue_row_id = ?", (issue_row_id,))
+        conn.execute("DELETE FROM ai_runs WHERE issue_row_id = ?", (issue_row_id,))
+        conn.execute("DELETE FROM issues WHERE id = ? AND issue_number < 0", (issue_row_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_result_run(issue_row_id: int) -> dict | None:
+    """The AI's current result for an issue: the newest READY_FOR_REVIEW / NEEDS_INPUT run,
+    unless you rejected the work since then. A follow-up that failed doesn't hide it."""
+    for run in get_ai_runs(issue_row_id, limit=10):
+        if run["status"] in ("READY_FOR_REVIEW", "NEEDS_INPUT"):
+            return run
+        if run["status"] in ("REJECTED", "RUNNING", "CONTINUED"):
+            return None
+    return None
+
+
+def set_ai_run_status(run_id: int, status: str) -> None:
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE ai_runs SET status = ? WHERE id = ?", (status, run_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def search_history(repo_id: int, issue_number: int, title: str, limit: int = 6) -> list[dict]:
     """Commits on the default branch that mention this issue (#123), then commits
     whose message or files look related to the title."""
     conn = get_conn()
     try:
         found: dict[str, dict] = {}
-        rows = conn.execute(
+        rows = [] if issue_number < 0 else conn.execute(
             "SELECT ref_id, title, body, files_changed FROM history_fts "
             "WHERE repo_id = ? AND history_fts MATCH ? LIMIT ?",
             (repo_id, f'"#{issue_number}" OR "{issue_number}"', limit),

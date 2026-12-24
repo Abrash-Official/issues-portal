@@ -162,12 +162,17 @@ The issue panel only shows the actions that fit the issue's state:
 
 | State | What you see |
 |---|---|
-| Not handled / rejected / removed | **Fix with AI…**: pick the AI, model and effort, add instructions and screenshots (paste or upload, up to 6), then **Queue AI** |
+| Not handled / rejected / removed | **Queue AI** (defaults) or **With prompt…**: pick the AI, model and effort, add instructions and screenshots (drag & drop, paste or upload, up to 6) |
 | Waiting in the queue | **Pause** (keeps its place, skipped for now) and **Remove from queue** (nothing on GitHub changes) |
 | Paused | **Resume** and **Remove from queue** |
 | AI running | Live progress and **Stop AI** (ends the run, its unfinished changes are thrown away) |
-| Ready for review | **Reject & try again** (same form: new instructions/images) and **Reject** (just throw the changes away) |
-| Needs input / failed | **Reply & run again** / **Try again**, and **Dismiss** |
+| Ready for review | **Ask for changes** (keeps the changes; the AI continues from them), **Reject & try again** (throws them away, new instructions/images) and **Reject** (just throws them away) |
+| Needs input | **Reply** (continues from where it stopped), **Start over…**, **Dismiss** |
+| Failed | **Try again…** and **Dismiss** |
+
+**Follow-ups.** *Ask for changes* / *Reply* queue a `FOLLOW_UP` job at the front of the queue. The worker checks out the AI's branch (when it was committed) or re-applies its saved diff on a fresh branch, and tells the AI it is continuing its own work. The previous run is marked `CONTINUED`, and **Files changed** shows everything on the branch, not just the latest step. If a follow-up fails or you stop it, the earlier result is left exactly as it was.
+
+**AI tasks (no GitHub issue).** **New AI task** on a repo page (also offered when a repo has no open issues) takes a free-form prompt, images, AI, model and effort. Tasks are stored as issue rows with negative numbers (Task 1 = `-1`), shown with a *Task* badge, never closed by GitHub sync, and worked on in branch `ai/task-<n>` with commits titled `chore: AI task <n>: …`. Everything else (live progress, review, follow-ups, reject, push, patch) works the same; **Delete task** removes a task, its runs and its local branch.
 
 Rejecting deletes the bot's `fix/issue-<n>` branch on the server (and on GitHub, if it was pushed), marks the run `REJECTED` and the issue `REJECTED`, which is never picked up automatically again. With *try again*, a new job goes to the front of the queue.
 
@@ -326,7 +331,8 @@ All routes are prefixed with `/api` and require `x-api-key` when `API_SECRET` is
 | `DELETE` | `/repos/{id}?delete_files=true`        | Remove a repo (optionally delete the clone)              |
 | `GET`    | `/repos/{id}/issues?include_closed=`   | Issues for a repo                                        |
 | `GET`    | `/issues/{id}?comments=`               | Issue detail, GitHub comments (unless `comments=false`) and the latest `ai_run` |
-| `POST`   | `/issues/{id}/{action}`                | `queue` (`{ ai_provider?, ai_model?, ai_effort?, instructions?, images? }`), `pause`, `cancel` (remove from queue), `resume`, `stop` (end a running AI), `reject` (`{ retry?, delete_remote?, …queue fields }`), `push` (push the committed branch) |
+| `POST`   | `/issues/{id}/{action}`                | `queue` (`{ ai_provider?, ai_model?, ai_effort?, instructions?, images? }`), `pause`, `cancel` (remove from queue), `resume`, `stop` (end a running AI), `reject` (`{ retry?, delete_remote?, …queue fields }`), `followup` (queue fields; continue from the current result), `push` (push the committed branch), `delete` (tasks only) |
+| `POST`   | `/repos/{id}/tasks`                    | `{ prompt, title?, images?, ai_provider?, ai_model?, ai_effort? }`: create an AI task and queue it |
 | `GET`    | `/queue`                               | `{ paused, active, waiting[] }`                          |
 | `POST`   | `/queue/toggle-pause`                  | Pause or resume the whole queue                          |
 | `POST`   | `/queue/reorder`                       | `{ ordered_ids: [] }`                                    |
@@ -342,7 +348,7 @@ SQLite (`backend/bot.db`, WAL mode):
 - `issues`: mirrored GitHub issues plus workflow fields (branch, AI summary, PR URL, changed files…).
 - `job_queue`: AI jobs with status `WAITING`, `ACTIVE`, `PAUSED` or `CANCELLED`, plus priority and position.
 - `issue_messages`: conversation log between the agent and a human.
-- `ai_runs`: one row per AI attempt: provider, model, effort, your instructions and attachments, status (`RUNNING`, `READY_FOR_REVIEW`, `NEEDS_INPUT`, `FAILED`, `REJECTED`, `CANCELLED`, `INTERRUPTED`), branch, `committed` / `pushed`, streamed logs (newest 200 KB), the current step (`activity`), diff and summary.
+- `ai_runs`: one row per AI attempt: provider, model, effort, your instructions and attachments, status (`RUNNING`, `READY_FOR_REVIEW`, `NEEDS_INPUT`, `FAILED`, `REJECTED`, `CANCELLED`, `CONTINUED`, `INTERRUPTED`), branch, `committed` / `pushed`, streamed logs (newest 200 KB), the current step (`activity`), diff and summary.
 - `repos.ai_provider` / `job_queue.ai_provider`: per-repo and per-task model override (`''` means inherit).
 - `history_fts`: an FTS5 index of commit subjects, bodies and changed files.
 

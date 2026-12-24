@@ -113,16 +113,23 @@ def build_prompt(issue: dict, comments: list[dict], ai_rules: str, context: dict
         comment_blocks.append(f"- {c.get('author', 'user')}: {c.get('body', '').strip()}")
     comments_section = "\n".join(comment_blocks) if comment_blocks else "None"
 
-    parts = [
-        f"You are fixing GitHub Issue #{issue.get('issue_number')}: {issue.get('title')}\n",
-        f"Issue Description:\n{issue.get('body_text') or 'No description provided.'}\n",
-    ]
+    if (issue.get("issue_number") or 0) < 0:
+        parts = [
+            f"You are doing a task in this repository: {issue.get('title')}\n",
+            f"Task description from the reviewer:\n{issue.get('body_text') or 'No description provided.'}\n",
+        ]
+    else:
+        parts = [
+            f"You are fixing GitHub Issue #{issue.get('issue_number')}: {issue.get('title')}\n",
+            f"Issue Description:\n{issue.get('body_text') or 'No description provided.'}\n",
+        ]
     if context.get("issue_images"):
         parts.append(
             "Images from the issue description (open each with the Read tool and look at it):\n"
             + "\n".join(f"- {p}" for p in context["issue_images"]) + "\n"
         )
-    parts.append(f"Recent Comments:\n{comments_section}\n")
+    if comments:
+        parts.append(f"Recent Comments:\n{comments_section}\n")
 
     history = context.get("history") or []
     mentions = [h for h in history if h.get("mentions_issue")]
@@ -151,21 +158,34 @@ def build_prompt(issue: dict, comments: list[dict], ai_rules: str, context: dict
         blocks = []
         for i, run in enumerate(reversed(previous), 1):
             files = [ln[len("diff --git a/"):].split(" b/")[0] for ln in (run.get("diff_text") or "").splitlines() if ln.startswith("diff --git a/")]
-            verdict = {"REJECTED": "REJECTED by the reviewer", "NEEDS_INPUT": "asked a question",
-                       "FAILED": "failed", "CANCELLED": "stopped by the reviewer"}.get(run.get("status"), run.get("status", "").lower())
+            verdict = {
+                "REJECTED": "REJECTED by the reviewer; its changes were thrown away",
+                "CANCELLED": "stopped by the reviewer; its changes were thrown away",
+                "FAILED": "failed; nothing was kept",
+                "CONTINUED": "kept; its changes are part of your starting point",
+                "NEEDS_INPUT": "asked a question",
+                "READY_FOR_REVIEW": "finished",
+            }.get(run.get("status"), (run.get("status") or "").lower())
             blocks.append(
                 f"Attempt {i} ({verdict}). Its summary:\n{_clip(run.get('summary_text') or '', 1500)}\n"
                 + (f"Files it changed: {', '.join(files)}\n" if files else "")
                 + (f"Reviewer's instructions for that attempt: {_clip(run.get('instructions') or '', 800)}\n" if run.get("instructions") else "")
             )
+        parts.append("Earlier AI attempts on this issue (oldest first):\n\n" + "\n".join(blocks))
+
+    cont = context.get("continue_from")
+    if cont:
         parts.append(
-            "Earlier AI attempts on this issue (their changes were thrown away; start from the current code):\n\n"
-            + "\n".join(blocks)
+            "THIS IS A FOLLOW-UP. The changes from your last attempt are already in the working tree "
+            "(or committed on this branch). Do not start over and do not undo them unless asked: build on "
+            "them to do what the reviewer asks below.\n"
+            f"What you reported last time:\n{_clip(cont.get('summary_text') or '', 1500)}\n"
         )
 
     if context.get("instructions") or context.get("note_images"):
         parts.append(
-            "Instructions from the reviewer for THIS attempt (these take priority):\n"
+            ("The reviewer's follow-up request (do this now):\n" if cont else
+             "Instructions from the reviewer for THIS attempt (these take priority):\n")
             + (context.get("instructions") or "(no text)") + "\n"
             + ("Images the reviewer attached (open each with the Read tool):\n"
                + "\n".join(f"- {p}" for p in context["note_images"]) + "\n" if context.get("note_images") else "")
