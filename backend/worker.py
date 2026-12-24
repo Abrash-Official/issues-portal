@@ -103,10 +103,14 @@ class IssueWorker:
         async def _log(line: str) -> None:
             db.append_ai_run_log(run_id, line)
 
+        async def _activity(text: str) -> None:
+            db.set_ai_run_activity(run_id, text)
+
         try:
             await _log(f"[{datetime.now(timezone.utc).isoformat()}] Starting issue #{issue['issue_number']} with {provider}")
 
             token = db.get_repo_token(repo)
+            await _activity("Preparing a clean branch")
             # git_ops uses blocking subprocess calls: run them in a thread so the API
             # and live sync keep responding while git works.
             branch = await asyncio.to_thread(
@@ -133,12 +137,14 @@ class IssueWorker:
                 repo_path=repo["local_path"],
                 prompt=prompt,
                 on_log=_log,
+                on_activity=_activity,
                 model_name=model_name,
             )
 
             if result["exit_code"] not in (0, None):
                 await _log(f"AI CLI exited with code {result['exit_code']}")
 
+            await _activity("Saving the changes")
             git_result = await asyncio.to_thread(
                 git_ops.commit_and_optionally_push,
                 repo_path=repo["local_path"],

@@ -175,10 +175,12 @@ async def fetch_linked_prs(owner: str, repo: str, token: str) -> dict[int, list[
 
 
 async def fetch_issue_comments(owner: str, repo: str, issue_number: int, token: str) -> list[dict]:
+    """Comments with both the Markdown source (for the AI prompt) and GitHub's own
+    rendered HTML (for the dashboard: private image links come back signed)."""
     async with httpx.AsyncClient(timeout=20) as client:
         resp = await client.get(
             f"{GITHUB_API}/repos/{owner}/{repo}/issues/{issue_number}/comments",
-            headers=_headers(token),
+            headers={**_headers(token), "Accept": "application/vnd.github.full+json"},
             params={"per_page": 50},
         )
         if resp.status_code != 200:
@@ -189,10 +191,28 @@ async def fetch_issue_comments(owner: str, repo: str, issue_number: int, token: 
                 "author": (c.get("user") or {}).get("login", ""),
                 "avatar_url": (c.get("user") or {}).get("avatar_url", ""),
                 "body": c.get("body") or "",
+                "body_html": c.get("body_html") or "",
                 "created_at": c.get("created_at", ""),
             }
             for c in resp.json()
         ]
+
+
+async def fetch_issue_body_html(owner: str, repo: str, issue_number: int, token: str) -> str:
+    """The issue description rendered by GitHub. Images uploaded to a private repo
+    (github.com/user-attachments/...) only load through the short-lived signed links
+    GitHub puts in this HTML, so the dashboard shows this instead of the raw text."""
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.get(
+                f"{GITHUB_API}/repos/{owner}/{repo}/issues/{issue_number}",
+                headers={**_headers(token), "Accept": "application/vnd.github.html+json"},
+            )
+        if resp.status_code != 200:
+            return ""
+        return resp.json().get("body_html") or ""
+    except httpx.HTTPError:
+        return ""
 
 
 def _git_auth_args(token: str) -> list[str]:

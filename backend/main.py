@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 import ai_runner
 import claude_auth
+import gemini_auth
 import db
 import github_service as gh
 from worker import IssueWorker
@@ -177,6 +178,9 @@ async def lifespan(_app: FastAPI):
     finally:
         await worker.stop()
         task.cancel()
+        # Don't leave a half-finished `claude auth login` / `agy login` running.
+        await claude_auth.cancel_login()
+        await gemini_auth.cancel_login()
 
 
 app = FastAPI(title="Issue Automation Portal", lifespan=lifespan)
@@ -314,35 +318,48 @@ async def api_claude_install():
     return {**result, "status": await api_ai_status()}
 
 
-@app.post("/api/ai/claude/login/start")
-async def api_claude_login_start():
-    """Starts `claude auth login`; returns the URL to open in your browser."""
+AUTH_MODULES = {"claude": claude_auth, "gemini": gemini_auth}
+
+
+def _auth_module(provider: str):
+    mod = AUTH_MODULES.get(provider)
+    if not mod:
+        raise HTTPException(status_code=404, detail="Unknown AI provider")
+    return mod
+
+
+@app.post("/api/ai/{provider}/login/start")
+async def api_ai_login_start(provider: str):
+    """Starts the CLI's headless sign-in; returns the URL to open in your browser."""
+    mod = _auth_module(provider)
     try:
-        return await claude_auth.start_login()
+        return await mod.start_login()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@app.post("/api/ai/claude/login/complete")
-async def api_claude_login_complete(body: ClaudeLoginCodeBody):
+@app.post("/api/ai/{provider}/login/complete")
+async def api_ai_login_complete(provider: str, body: ClaudeLoginCodeBody):
     """Sends the code shown after signing in to the waiting CLI."""
+    mod = _auth_module(provider)
     try:
-        auth = await claude_auth.complete_login(body.code)
+        auth = await mod.complete_login(body.code)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"auth": auth, "status": await api_ai_status()}
 
 
-@app.post("/api/ai/claude/login/cancel")
-async def api_claude_login_cancel():
-    await claude_auth.cancel_login()
+@app.post("/api/ai/{provider}/login/cancel")
+async def api_ai_login_cancel(provider: str):
+    await _auth_module(provider).cancel_login()
     return {"ok": True}
 
 
-@app.post("/api/ai/claude/logout")
-async def api_claude_logout():
-    await claude_auth.cancel_login()
-    await claude_auth.logout()
+@app.post("/api/ai/{provider}/logout")
+async def api_ai_logout(provider: str):
+    mod = _auth_module(provider)
+    await mod.cancel_login()
+    await mod.logout()
     return await api_ai_status()
 
 
@@ -517,9 +534,15 @@ async def api_issue_detail(issue_row_id: int, comments: bool = True):
         repo = db.get_repo(issue["repo_id"], include_secret=True)
         token = db.get_repo_token(repo) if repo else ""
         if token:
-            gh_comments = await gh.fetch_issue_comments(
-                issue["github_owner"], issue["github_repo"], issue["issue_number"], token
+            gh_comments, body_html = await asyncio.gather(
+                gh.fetch_issue_comments(
+                    issue["github_owner"], issue["github_repo"], issue["issue_number"], token
+                ),
+                gh.fetch_issue_body_html(
+                    issue["github_owner"], issue["github_repo"], issue["issue_number"], token
+                ),
             )
+            issue["body_html"] = body_html
     return {"issue": issue, "comments": gh_comments, "ai_run": db.get_latest_ai_run(issue_row_id)}
 
 

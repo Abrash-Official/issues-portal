@@ -86,6 +86,7 @@ issues-portal/
 │   ├── worker.py              # IssueWorker: takes queued jobs and runs them one at a time
 │   ├── ai_runner.py           # Builds the prompt and runs the claude / agy CLI
 │   ├── claude_auth.py         # Install the Claude CLI and the "Connect Claude" sign-in
+│   ├── gemini_auth.py         # "Connect Google account" sign-in for the agy CLI
 │   ├── git_ops.py             # Issue branches, diff, commit and push (main/master always blocked)
 │   └── .env.example
 ├── frontend/
@@ -149,13 +150,15 @@ GitHub ──(every 2 s: 1 conditional request per repo)──▶ backend ──
 1. **Pre-checks.** It skips jobs whose repo isn't `READY` or is disabled, so one broken repo doesn't block the rest. If the issue has gained a linked PR since it was queued, the job is dropped and the issue becomes `PR_LINKED`.
 2. **Model choice.** The per-task model (picked next to **Queue AI**) wins, then the repo's **Default AI model**, then the global default from **AI Models** (Claude unless changed). Optional model names and the AI rules are also set in **AI Models**.
 3. **Branch.** It fetches `origin/<default>` with the repo token and creates `fix/issue-<n>` from it. Work on `main` / `master` is always refused.
-4. **AI run.** It runs the CLI in the clone (8-minute timeout) and streams the output into the run log.
+4. **AI run.** It runs the CLI in the clone (15-minute timeout). Claude runs with `--output-format stream-json --verbose`; each event becomes a readable step in the run log ("Reading src/app.ts", "Editing …", "Running: …"), and the current step is shown as **Working on now** in the issue panel and the queue panel. Gemini runs as `agy -p "<prompt>" --mode accept-edits` (retried without `--mode` if the installed `agy` doesn't know it), and its text output is streamed as-is.
 5. **Commit and push.** It commits as the repo's Git author if *Allow local add & commit* is on; otherwise the changes are thrown away after the diff is saved. It pushes only if *Allow git push* is on.
-6. **Result.** The issue becomes `READY_FOR_REVIEW`, or `NEEDS_INPUT` when the AI asked a question or changed nothing. Runs that crash are recorded as `FAILED`.
+6. **Result.** The panel shows the AI's final answer split into **What changed** (the short part after the `STATUS:` line) and a folded **Full explanation**, then **Files changed**: one card per file with line numbers and added/removed counts. The issue becomes `READY_FOR_REVIEW`, or `NEEDS_INPUT` when the AI asked a question or changed nothing. Runs that crash are recorded as `FAILED`.
 
 While a run is working, the worker holds a per-repo git lock, so the 2-minute `git fetch` skips that repo instead of interfering. Issue syncing stays live. If the server restarts mid-run (for example after an auto-deploy), the job goes back to the front of the queue and its run is marked `INTERRUPTED`.
 
-### Connecting Claude
+### Connecting the AI CLIs
+
+#### Claude
 
 Everything happens in **AI Models** in the header:
 
@@ -164,6 +167,16 @@ Everything happens in **AI Models** in the header:
 3. The card then shows **Connected**, with your email, plan and sign-in expiry. **Disconnect** runs `claude auth logout`.
 
 The login is stored by the CLI in `~/.claude` of the user that runs uvicorn, and the worker's `claude -p` runs use it. If `ANTHROPIC_API_KEY` is set in the server environment, the CLI bills that key instead of your subscription; the card warns about this. No `.env` changes are needed.
+
+#### Gemini (Antigravity CLI)
+
+Install `agy` on the server yourself (see the Antigravity docs). Then click **Connect Google account** on the Gemini card. The server runs `agy login --no-browser` inside a pseudo-terminal, a Google sign-in tab opens, and you paste the authorization code back into the dashboard, the same way as for Claude. Status comes from `agy login --status` and **Disconnect** runs `agy logout`.
+
+`agy` keeps the login in the OS keyring (Secret Service on Linux). On a headless server without a running keyring the sign-in may not be saved; the error message says so. The alternatives from the Antigravity docs are `GEMINI_API_KEY` or Google Cloud ADC (`AGY_ADC_AUTH=true`).
+
+### Issue text
+
+The issue panel shows the description and comments as GitHub renders them (fetched with `Accept: application/vnd.github.html+json`), sanitized with DOMPurify. That way headings, lists and code look like they do on GitHub, and images uploaded to a private repo load through the short-lived signed links GitHub includes. If an image still can't be loaded, a link to it is shown instead. AI summaries are rendered from Markdown with marked.
 
 ## Getting started (local)
 
@@ -270,10 +283,10 @@ All routes are prefixed with `/api` and require `x-api-key` when `API_SECRET` is
 | `GET`    | `/ai/status`                           | CLI status (`claude`, `agy`), default provider, model names, AI rules |
 | `POST`   | `/ai/config`                           | `{ default_ai_provider, claude_model_name?, gemini_model_name?, ai_rules? }` |
 | `POST`   | `/ai/claude/install`                   | Run the official Claude CLI installer on the server     |
-| `POST`   | `/ai/claude/login/start`               | Start `claude auth login`; returns `{ url }` to open     |
-| `POST`   | `/ai/claude/login/complete`            | `{ code }`: finish signing in with the code from the browser |
-| `POST`   | `/ai/claude/login/cancel`              | Abandon a sign-in in progress                            |
-| `POST`   | `/ai/claude/logout`                    | `claude auth logout`                                     |
+| `POST`   | `/ai/{claude\|gemini}/login/start`     | Start the CLI's headless sign-in; returns `{ url }` to open |
+| `POST`   | `/ai/{claude\|gemini}/login/complete`  | `{ code }`: finish signing in with the code from the browser |
+| `POST`   | `/ai/{claude\|gemini}/login/cancel`    | Abandon a sign-in in progress                            |
+| `POST`   | `/ai/{claude\|gemini}/logout`          | `claude auth logout` / `agy logout`                      |
 | `GET`    | `/github/status`                       | Connection status, username, avatar                      |
 | `POST`   | `/github/connect`                      | `{ token }`: verify and store the default PAT            |
 | `GET`    | `/github/repos`                        | Repositories the PAT can access                          |
@@ -300,7 +313,7 @@ SQLite (`backend/bot.db`, WAL mode):
 - `issues`: mirrored GitHub issues plus workflow fields (branch, AI summary, PR URL, changed files…).
 - `job_queue`: AI jobs with status `WAITING`, `ACTIVE`, `PAUSED` or `CANCELLED`, plus priority and position.
 - `issue_messages`: conversation log between the agent and a human.
-- `ai_runs`: one row per AI attempt: provider, status, branch, streamed logs (newest 200 KB), diff and summary.
+- `ai_runs`: one row per AI attempt: provider, status, branch, streamed logs (newest 200 KB), the current step (`activity`), diff and summary.
 - `repos.ai_provider` / `job_queue.ai_provider`: per-repo and per-task model override (`''` means inherit).
 - `history_fts`: an FTS5 index of commit subjects, bodies and changed files.
 

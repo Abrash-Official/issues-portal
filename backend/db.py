@@ -194,6 +194,7 @@ def init_db() -> None:
         _ensure_column(conn, "issues", "linked_prs_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "repos", "ai_provider", "TEXT DEFAULT ''")
         _ensure_column(conn, "job_queue", "ai_provider", "TEXT DEFAULT ''")
+        _ensure_column(conn, "ai_runs", "activity", "TEXT DEFAULT ''")
         conn.commit()
     finally:
         conn.close()
@@ -220,7 +221,7 @@ def data_fingerprint() -> str:
             "auto_trigger_assigned, github_username FROM repos ORDER BY id",
             "SELECT key, value FROM settings WHERE key IN ('queue_paused', 'github_username', "
             "'default_ai_provider', 'claude_model_name', 'gemini_model_name') ORDER BY key",
-            "SELECT id, status, length(logs), finished_at FROM ai_runs ORDER BY id DESC LIMIT 50",
+            "SELECT id, status, length(logs), activity, finished_at FROM ai_runs ORDER BY id DESC LIMIT 50",
         ):
             for row in conn.execute(sql):
                 h.update(repr(tuple(row)).encode())
@@ -862,7 +863,12 @@ def list_queue() -> dict:
         rows = conn.execute(
             """
             SELECT q.*, i.issue_number, i.title AS issue_title, i.url AS issue_url,
-                   i.workflow_status, r.display_name AS repo_name, r.slug AS repo_slug
+                   i.workflow_status, r.display_name AS repo_name, r.slug AS repo_slug,
+                   CASE q.status WHEN 'ACTIVE' THEN (
+                       SELECT a.activity FROM ai_runs a
+                       WHERE a.issue_row_id = q.issue_row_id AND a.status = 'RUNNING'
+                       ORDER BY a.id DESC LIMIT 1
+                   ) END AS activity
             FROM job_queue q
             JOIN issues i ON i.id = q.issue_row_id
             JOIN repos r ON r.id = q.repo_id
@@ -954,6 +960,16 @@ def append_ai_run_log(run_id: int, line: str) -> None:
             "UPDATE ai_runs SET logs = substr(logs || ? || char(10), -?) WHERE id = ?",
             (line, MAX_RUN_LOG_CHARS, run_id),
         )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def set_ai_run_activity(run_id: int, activity: str) -> None:
+    """One short line saying what the AI is doing right now ("Editing src/app.ts")."""
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE ai_runs SET activity = ? WHERE id = ?", ((activity or "")[:300], run_id))
         conn.commit()
     finally:
         conn.close()

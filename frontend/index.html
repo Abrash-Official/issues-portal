@@ -17,6 +17,9 @@
   </script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@1.94.0/dist/umd/lucide.min.js"></script>
+  <!-- Markdown for issue text and AI summaries; DOMPurify keeps the HTML safe -->
+  <script src="https://unpkg.com/marked@15.0.12/marked.min.js"></script>
+  <script src="https://unpkg.com/dompurify@3.2.6/dist/purify.min.js"></script>
   <script>
     tailwind.config = {
       darkMode: 'class',
@@ -57,6 +60,29 @@
     .anim-drawer { animation: slideIn .22s ease-out; }
     .anim-sheet { animation: sheetUp .2s ease-out; }
     .anim-fade { animation: fadeIn .15s ease-out; }
+    /* Rendered Markdown (issue descriptions, comments, AI summaries) */
+    .md { font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+    .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+    .md h1, .md h2, .md h3, .md h4 { font-weight: 600; line-height: 1.3; margin: 1.1em 0 .45em; }
+    .md h1 { font-size: 1.25em; } .md h2 { font-size: 1.12em; padding-bottom: .25em; border-bottom: 1px solid rgba(148,163,184,.3); }
+    .md h3 { font-size: 1em; } .md h4 { font-size: .95em; }
+    .md p, .md ul, .md ol, .md blockquote, .md pre, .md table { margin: .6em 0; }
+    .md ul { list-style: disc; padding-left: 1.4em; } .md ol { list-style: decimal; padding-left: 1.4em; }
+    .md li { margin: .2em 0; } .md li > p { margin: .2em 0; }
+    .md ul.contains-task-list { list-style: none; padding-left: .2em; } .md input[type=checkbox] { margin-right: .4em; }
+    .md a { color: #4f46e5; text-decoration: underline; text-underline-offset: 2px; }
+    .md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85em; padding: .12em .35em; border-radius: 5px; background: rgba(148,163,184,.18); }
+    .md pre { padding: .8em 1em; border-radius: 10px; overflow-x: auto; background: #0f172a; color: #e2e8f0; }
+    .md pre code { background: none; padding: 0; font-size: 12px; }
+    .md blockquote { padding-left: .9em; border-left: 3px solid rgba(148,163,184,.5); color: #64748b; }
+    .md img { max-width: 100%; height: auto; border-radius: 10px; border: 1px solid rgba(148,163,184,.3); margin: .4em 0; }
+    .md table { border-collapse: collapse; display: block; overflow-x: auto; font-size: 13px; }
+    .md th, .md td { border: 1px solid rgba(148,163,184,.35); padding: .35em .7em; text-align: left; }
+    .md th { background: rgba(148,163,184,.12); font-weight: 600; }
+    .md hr { border: 0; border-top: 1px solid rgba(148,163,184,.35); margin: 1em 0; }
+    .md details { margin: .6em 0; } .md summary { cursor: pointer; font-weight: 500; }
+    .dark .md a { color: #818cf8; } .dark .md blockquote { color: #94a3b8; }
+    .md img.img-broken { display: none; }
     .hero-pattern { background-image: radial-gradient(rgba(255,255,255,.18) 1px, transparent 1px); background-size: 18px 18px; }
 
     /* Restyle the external guard.js sign-in screen to match the app */
@@ -527,6 +553,41 @@
     let selectedGhRepoUrl = '';
     let repoSearch = '';
 
+    // ---- Markdown -------------------------------------------------------------
+    if (window.DOMPurify) {
+      DOMPurify.addHook('afterSanitizeAttributes', node => {
+        if (node.tagName === 'A') { node.setAttribute('target', '_blank'); node.setAttribute('rel', 'noopener noreferrer'); }
+        if (node.tagName === 'IMG') { node.setAttribute('loading', 'lazy'); node.setAttribute('referrerpolicy', 'no-referrer'); }
+      });
+    }
+    function safeHtml(html) {
+      return window.DOMPurify ? DOMPurify.sanitize(html, { ADD_ATTR: ['target'] }) : esc(html);
+    }
+    function renderMarkdown(text) {
+      if (!text) return '';
+      if (!window.marked) return `<p class="whitespace-pre-wrap">${esc(text)}</p>`;
+      return safeHtml(marked.parse(text, { gfm: true, breaks: true }));
+    }
+    // GitHub's own HTML when we have it (private image links come back signed), else our Markdown.
+    function githubBodyHtml(html, text, empty) {
+      if (html) return safeHtml(html);
+      return text ? renderMarkdown(text) : `<p class="muted">${empty}</p>`;
+    }
+    // An image GitHub won't serve to us: show a link to it instead of a broken icon.
+    function mdImageError(img) {
+      if (img.dataset.failed) return;
+      img.dataset.failed = '1';
+      img.classList.add('img-broken');
+      const a = document.createElement('a');
+      a.href = img.closest('a')?.href || img.src; a.target = '_blank'; a.rel = 'noopener';
+      a.className = 'not-prose inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs no-underline dark:border-slate-700';
+      a.textContent = '🖼 Image (open on GitHub)';
+      img.after(a);
+    }
+    document.addEventListener('error', e => {
+      if (e.target.tagName === 'IMG' && e.target.closest('.md')) mdImageError(e.target);
+    }, true);
+
     function esc(str) {
       return String(str ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
     }
@@ -636,7 +697,7 @@
     }
     function openModal(id) { showOverlay(id, true); }
     function closeModal(id) {
-      if (id === 'aiModal' && claudeLoginUrl) cancelClaudeLogin(true);
+      if (id === 'aiModal' && connectingProvider()) cancelAiLogin(connectingProvider(), true);
       showOverlay(id, false);
       resetPasswordFields(document.getElementById(id));
     }
@@ -1012,63 +1073,71 @@
       warn: 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300',
       bad: 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300',
     };
+    const AUTH_COPY = {
+      claude: { name: 'Claude', account: 'Claude account', bin: 'claude', authorize: 'Authorize',
+                keyVar: 'ANTHROPIC_API_KEY', keyNote: 'runs bill that API key instead of your subscription' },
+      gemini: { name: 'Gemini', account: 'Google account', bin: 'agy', authorize: 'Allow',
+                keyVar: 'GEMINI_API_KEY', keyNote: 'agy can use that key instead of a Google sign-in' },
+    };
+
+    // ---- Connect an AI CLI (sign in on the server) -----------------------------
+    // 1. The server starts the CLI's headless sign-in and returns a sign-in link.
+    // 2. That link opens in a new tab; you sign in and approve access.
+    // 3. The page shows a code; you paste it here and the server finishes signing in.
+    const aiBusy = { claude: '', gemini: '' };        // '', 'install', 'start', 'finish', 'logout'
+    const aiLoginUrl = { claude: '', gemini: '' };
 
     function cliCard(key, info) {
+      const copy = AUTH_COPY[key];
       const installed = info && info.installed;
-      const isClaude = key === 'claude';
       const auth = (info && info.auth) || {};
-      // Claude also needs to be signed in; Gemini only reports whether it is installed.
-      const state = !installed ? 'bad' : (isClaude && !auth.logged_in ? 'warn' : 'ok');
+      const state = !installed ? 'bad' : (!auth.logged_in ? 'warn' : 'ok');
       const chip = !installed ? ['circle-x', 'Not installed']
-        : isClaude ? (auth.logged_in ? ['circle-check', 'Connected'] : ['plug-zap', 'Not connected'])
-        : ['circle-check', 'Installed'];
-      const busy = isClaude && claudeBusy;
+        : auth.logged_in ? ['circle-check', 'Connected'] : ['plug-zap', 'Not connected'];
+      const busy = aiBusy[key];
+      const spin = (what, icon) => `<i data-lucide="${busy === what ? 'loader-circle' : icon}" class="h-3.5 w-3.5 ${busy === what ? 'animate-spin' : ''}"></i>`;
+      const version = `<div class="truncate font-mono text-[11px] muted" title="${esc(info && info.binary)}">${esc((info && info.version) || '')}</div>`;
 
       let body;
-      if (!installed && isClaude) {
+      if (!installed && key === 'claude') {
         body = `
           <p class="text-xs muted">The Claude CLI isn't installed on your server yet.</p>
           <button onclick="installClaude()" ${busy ? 'disabled' : ''} class="btn-primary btn-sm mt-3 w-full">
-            <i data-lucide="${busy === 'install' ? 'loader-circle' : 'download'}" class="h-3.5 w-3.5 ${busy === 'install' ? 'animate-spin' : ''}"></i>
-            ${busy === 'install' ? 'Installing… (can take a minute)' : 'Install Claude CLI'}
+            ${spin('install', 'download')} ${busy === 'install' ? 'Installing… (can take a minute)' : 'Install Claude CLI'}
           </button>
           <p class="mt-2 text-[11px] muted">Or run on the VPS: <code class="break-all">${esc(aiStatus.claude_install_command || '')}</code></p>`;
       } else if (!installed) {
         body = `<p class="text-xs muted">Install the <code>agy</code> CLI on the VPS to use this model.</p>`;
-      } else if (isClaude && !auth.logged_in) {
+      } else if (!auth.logged_in) {
         body = `
-          <div class="truncate font-mono text-[11px] muted" title="${esc(info.binary)}">${esc(info.version || '')}</div>
-          <p class="mt-1.5 text-xs muted">Sign in with your Claude account so the AI can work on your issues.</p>
-          <button onclick="connectClaude()" ${busy ? 'disabled' : ''} class="btn-primary btn-sm mt-3 w-full">
-            <i data-lucide="${busy === 'start' ? 'loader-circle' : 'log-in'}" class="h-3.5 w-3.5 ${busy === 'start' ? 'animate-spin' : ''}"></i>
-            Connect Claude account
-          </button>`;
-      } else if (isClaude) {
-        const until = auth.expires_at ? new Date(auth.expires_at) : null;
-        body = `
-          <div class="space-y-0.5 text-xs">
-            ${auth.email ? `<div class="flex items-center gap-1.5 truncate font-medium"><i data-lucide="user-round" class="h-3.5 w-3.5 shrink-0"></i>${esc(auth.email)}</div>` : ''}
-            <div class="muted">${esc([auth.subscription && auth.subscription.toUpperCase() + ' plan', until && !isNaN(until) ? 'until ' + until.toLocaleDateString() : ''].filter(Boolean).join(' · '))}</div>
-            <div class="truncate font-mono text-[11px] muted" title="${esc(info.binary)}">${esc(info.version || '')}</div>
-          </div>
-          <button onclick="disconnectClaude()" ${busy ? 'disabled' : ''} class="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 hover:underline dark:text-rose-400">
-            <i data-lucide="log-out" class="h-3 w-3"></i> Disconnect
+          ${version}
+          <p class="mt-1.5 text-xs muted">Sign in with your ${copy.account} so ${copy.name} can work on your issues.</p>
+          <button onclick="connectAi('${key}')" ${busy ? 'disabled' : ''} class="btn-primary btn-sm mt-3 w-full">
+            ${spin('start', 'log-in')} Connect ${copy.account}
           </button>`;
       } else {
-        body = `<div class="space-y-0.5 font-mono text-[11px] muted">
-          <div class="truncate" title="${esc(info.version)}">${esc(info.version || 'installed')}</div>
-          <div class="truncate" title="${esc(info.binary)}">${esc(info.binary)}</div></div>`;
+        const until = auth.expires_at ? new Date(auth.expires_at) : null;
+        const plan = [auth.subscription && auth.subscription.toUpperCase() + ' plan', until && !isNaN(until) ? 'until ' + until.toLocaleDateString() : ''].filter(Boolean).join(' · ');
+        body = `
+          <div class="space-y-0.5 text-xs">
+            ${auth.email ? `<div class="flex items-center gap-1.5 truncate font-medium"><i data-lucide="user-round" class="h-3.5 w-3.5 shrink-0"></i>${esc(auth.email)}</div>` : '<div class="font-medium">Signed in</div>'}
+            ${plan ? `<div class="muted">${esc(plan)}</div>` : ''}
+            ${version}
+          </div>
+          <button onclick="disconnectAi('${key}')" ${busy ? 'disabled' : ''} class="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 hover:underline dark:text-rose-400">
+            <i data-lucide="log-out" class="h-3 w-3"></i> Disconnect
+          </button>`;
       }
-      const keyWarning = isClaude && auth.api_key_env_set ? `
+      const keyWarning = auth.api_key_env_set ? `
         <p class="mt-2 flex items-start gap-1 text-[11px] text-amber-700 dark:text-amber-300">
           <i data-lucide="triangle-alert" class="mt-0.5 h-3 w-3 shrink-0"></i>
-          ANTHROPIC_API_KEY is set on the server, so runs bill that API key instead of your subscription.
+          ${copy.keyVar} is set on the server, so ${copy.keyNote}.
         </p>` : '';
 
       return `
         <div class="rounded-xl border p-3.5 ${CARD_TONES[state]}">
           <div class="mb-2 flex items-center justify-between gap-2">
-            <span class="flex min-w-0 items-center gap-1.5 text-sm font-semibold"><i data-lucide="${isClaude ? 'sparkles' : 'gem'}" class="h-4 w-4 shrink-0"></i><span class="truncate">${esc((info && info.label) || key)}</span></span>
+            <span class="flex min-w-0 items-center gap-1.5 text-sm font-semibold"><i data-lucide="${key === 'claude' ? 'sparkles' : 'gem'}" class="h-4 w-4 shrink-0"></i><span class="truncate">${esc((info && info.label) || key)}</span></span>
             <span class="chip shrink-0 ${CHIP_TONES[state]}"><i data-lucide="${chip[0]}" class="h-3 w-3"></i>${chip[1]}</span>
           </div>
           ${body}${keyWarning}
@@ -1078,32 +1147,32 @@
     function renderCliCards() {
       if (!aiStatus) return;
       document.getElementById('aiCliStatus').innerHTML = cliCard('claude', aiStatus.cli.claude) + cliCard('gemini', aiStatus.cli.gemini);
-      renderClaudeConnectPanel();
+      renderConnectPanel();
       refreshIcons();
     }
 
-    // ---- Connect Claude (sign in on the server's CLI) ---------------------------
-    // 1. The server starts `claude auth login` and returns a sign-in link.
-    // 2. That link opens in a new tab; you sign in to Claude and approve access.
-    // 3. Claude shows a code; you paste it here and the server finishes signing in.
-    let claudeBusy = '';          // '', 'install', 'start', 'finish', 'logout'
-    let claudeLoginUrl = '';
+    function connectingProvider() {
+      return aiLoginUrl.claude ? 'claude' : aiLoginUrl.gemini ? 'gemini' : '';
+    }
 
-    function renderClaudeConnectPanel() {
+    function renderConnectPanel() {
       const panel = document.getElementById('claudeConnectPanel');
-      if (!claudeLoginUrl) { panel.classList.add('hidden'); panel.innerHTML = ''; return; }
+      const key = connectingProvider();
+      if (!key) { panel.classList.add('hidden'); panel.innerHTML = ''; return; }
+      const copy = AUTH_COPY[key];
+      const busy = aiBusy[key];
       panel.classList.remove('hidden');
       panel.innerHTML = `
         <div class="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 dark:border-indigo-500/30 dark:bg-indigo-500/10">
           <div class="mb-3 flex items-center gap-2 text-sm font-semibold text-indigo-800 dark:text-indigo-200">
-            <i data-lucide="log-in" class="h-4 w-4"></i> Connect your Claude account
+            <i data-lucide="log-in" class="h-4 w-4"></i> Connect ${copy.name} — your ${copy.account}
           </div>
           <ol class="space-y-3 text-sm">
             <li class="flex gap-2.5">
               <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">1</span>
               <div class="min-w-0">
-                Sign in with your Claude account in the tab that opened and click <strong>Authorize</strong>.
-                <a href="${esc(claudeLoginUrl)}" target="_blank" rel="noopener" class="mt-1 flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+                Sign in with your ${copy.account} in the tab that opened and click <strong>${copy.authorize}</strong>.
+                <a href="${esc(aiLoginUrl[key])}" target="_blank" rel="noopener" class="mt-1 flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
                   <i data-lucide="external-link" class="h-3 w-3"></i> No tab opened? Open the sign-in page
                 </a>
               </div>
@@ -1111,84 +1180,87 @@
             <li class="flex gap-2.5">
               <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">2</span>
               <div class="min-w-0 flex-1">
-                Copy the code Claude shows you and paste it here:
+                Copy the code the page shows you and paste it here:
                 <div class="mt-2 flex flex-col gap-2 sm:flex-row">
-                  <input id="claudeLoginCode" type="text" autocomplete="off" spellcheck="false" placeholder="Paste the code…"
-                    onkeydown="if (event.key === 'Enter') finishClaudeLogin()" class="input font-mono text-xs" />
-                  <button onclick="finishClaudeLogin()" ${claudeBusy === 'finish' ? 'disabled' : ''} class="btn-primary shrink-0">
-                    <i data-lucide="${claudeBusy === 'finish' ? 'loader-circle' : 'check'}" class="h-4 w-4 ${claudeBusy === 'finish' ? 'animate-spin' : ''}"></i>
-                    ${claudeBusy === 'finish' ? 'Connecting…' : 'Finish connecting'}
+                  <input id="aiLoginCode" type="text" autocomplete="off" spellcheck="false" placeholder="Paste the code…"
+                    onkeydown="if (event.key === 'Enter') finishAiLogin('${key}')" class="input font-mono text-xs" />
+                  <button onclick="finishAiLogin('${key}')" ${busy === 'finish' ? 'disabled' : ''} class="btn-primary shrink-0">
+                    <i data-lucide="${busy === 'finish' ? 'loader-circle' : 'check'}" class="h-4 w-4 ${busy === 'finish' ? 'animate-spin' : ''}"></i>
+                    ${busy === 'finish' ? 'Connecting…' : 'Finish connecting'}
                   </button>
                 </div>
               </div>
             </li>
           </ol>
-          <button onclick="cancelClaudeLogin()" class="mt-3 text-xs font-medium text-slate-500 hover:underline dark:text-slate-400">Cancel</button>
+          <button onclick="cancelAiLogin('${key}')" class="mt-3 text-xs font-medium text-slate-500 hover:underline dark:text-slate-400">Cancel</button>
         </div>`;
     }
 
-    async function connectClaude() {
+    async function connectAi(key) {
+      const other = key === 'claude' ? 'gemini' : 'claude';
+      if (aiLoginUrl[other]) cancelAiLogin(other, true);
       // Open the tab now, while we're still inside the click, so pop-up blockers allow it.
       const tab = window.open('about:blank', '_blank');
-      claudeBusy = 'start'; renderCliCards();
+      aiBusy[key] = 'start'; renderCliCards();
       try {
-        const res = await api('/api/ai/claude/login/start', { method: 'POST' });
-        claudeLoginUrl = res.url;
+        const res = await api(`/api/ai/${key}/login/start`, { method: 'POST' });
+        aiLoginUrl[key] = res.url;
         if (tab) { tab.opener = null; tab.location.href = res.url; }
-        claudeBusy = ''; renderCliCards();
+        aiBusy[key] = ''; renderCliCards();
         setTimeout(() => {
           document.getElementById('claudeConnectPanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          document.getElementById('claudeLoginCode')?.focus({ preventScroll: true });
+          document.getElementById('aiLoginCode')?.focus({ preventScroll: true });
         }, 50);
       } catch (e) {
         if (tab) tab.close();
-        claudeBusy = ''; renderCliCards();
+        aiBusy[key] = ''; renderCliCards();
         toast(e.message);
       }
     }
 
-    async function finishClaudeLogin() {
-      const code = (document.getElementById('claudeLoginCode')?.value || '').trim();
+    async function finishAiLogin(key) {
+      const code = (document.getElementById('aiLoginCode')?.value || '').trim();
       if (!code) return toast('Paste the code shown after you signed in');
-      claudeBusy = 'finish'; renderCliCards();
+      aiBusy[key] = 'finish'; renderCliCards();
       try {
-        const res = await api('/api/ai/claude/login/complete', { method: 'POST', body: JSON.stringify({ code }) });
+        const res = await api(`/api/ai/${key}/login/complete`, { method: 'POST', body: JSON.stringify({ code }) });
         aiStatus = res.status;
-        claudeLoginUrl = '';
-        toast(`Claude connected${res.auth.email ? ' as ' + res.auth.email : ''}`);
+        aiLoginUrl[key] = '';
+        toast(`${AUTH_COPY[key].name} connected${res.auth.email ? ' as ' + res.auth.email : ''}`);
       } catch (e) {
         // The server ends the sign-in after a wrong code, so start over cleanly.
-        claudeLoginUrl = '';
+        aiLoginUrl[key] = '';
         toast(e.message);
       } finally {
-        claudeBusy = ''; renderCliCards();
+        aiBusy[key] = ''; renderCliCards();
       }
     }
 
-    async function cancelClaudeLogin(silent) {
-      claudeLoginUrl = '';
+    async function cancelAiLogin(key, silent) {
+      aiLoginUrl[key] = '';
       renderCliCards();
-      try { await api('/api/ai/claude/login/cancel', { method: 'POST' }); } catch (e) { if (!silent) toast(e.message); }
+      try { await api(`/api/ai/${key}/login/cancel`, { method: 'POST' }); } catch (e) { if (!silent) toast(e.message); }
     }
 
     async function installClaude() {
-      claudeBusy = 'install'; renderCliCards();
+      aiBusy.claude = 'install'; renderCliCards();
       try {
         const res = await api('/api/ai/claude/install', { method: 'POST' });
         aiStatus = res.status;
         toast('Claude CLI installed — now connect your account');
       } catch (e) { toast(e.message); }
-      finally { claudeBusy = ''; renderCliCards(); }
+      finally { aiBusy.claude = ''; renderCliCards(); }
     }
 
-    async function disconnectClaude() {
-      if (!confirm('Disconnect your Claude account from the server? Queued AI tasks that use Claude will fail until you connect again.')) return;
-      claudeBusy = 'logout'; renderCliCards();
+    async function disconnectAi(key) {
+      const name = AUTH_COPY[key].name;
+      if (!confirm(`Disconnect ${name} from the server? Queued AI tasks that use ${name} will fail until you connect again.`)) return;
+      aiBusy[key] = 'logout'; renderCliCards();
       try {
-        aiStatus = await api('/api/ai/claude/logout', { method: 'POST' });
-        toast('Claude disconnected');
+        aiStatus = await api(`/api/ai/${key}/logout`, { method: 'POST' });
+        toast(`${name} disconnected`);
       } catch (e) { toast(e.message); }
-      finally { claudeBusy = ''; renderCliCards(); }
+      finally { aiBusy[key] = ''; renderCliCards(); }
     }
 
     async function loadAiStatus(fillForm = false) {
@@ -1246,14 +1318,114 @@
       INTERRUPTED: ['bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30', 'circle-pause', 'Interrupted'],
     };
 
+    // Split a unified diff into files with their hunks and line numbers.
+    function parseDiff(diff) {
+      const files = [];
+      let file = null, oldNo = 0, newNo = 0;
+      for (const line of diff.split('\n')) {
+        if (line.startsWith('diff --git ')) {
+          const m = line.match(/^diff --git a\/(.*) b\/(.*)$/);
+          file = { path: m ? m[2] : line.slice(11), oldPath: m ? m[1] : '', kind: 'modified', add: 0, del: 0, rows: [], binary: false };
+          files.push(file);
+          continue;
+        }
+        if (!file) continue;
+        if (line.startsWith('new file mode')) { file.kind = 'added'; continue; }
+        if (line.startsWith('deleted file mode')) { file.kind = 'deleted'; continue; }
+        if (line.startsWith('rename from') || line.startsWith('similarity index')) { file.kind = 'renamed'; continue; }
+        if (line.startsWith('Binary files')) { file.binary = true; continue; }
+        if (line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('rename to') || line.startsWith('old mode') || line.startsWith('new mode')) continue;
+        const h = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+        if (h) { oldNo = +h[1]; newNo = +h[2]; file.rows.push({ t: 'hunk', text: h[3].trim() }); continue; }
+        if (line.startsWith('\\')) continue; // "\ No newline at end of file"
+        if (line === '') continue;        // end of the diff (context lines start with a space)
+        if (line.startsWith('+')) { file.add++; file.rows.push({ t: 'add', n: newNo++, text: line.slice(1) }); }
+        else if (line.startsWith('-')) { file.del++; file.rows.push({ t: 'del', o: oldNo++, text: line.slice(1) }); }
+        else if (file.rows.length) { file.rows.push({ t: 'ctx', o: oldNo++, n: newNo++, text: line.slice(1) }); }
+      }
+      return files;
+    }
+
+    const DIFF_KIND = {
+      added: ['file-plus', 'New file', 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'],
+      deleted: ['file-minus', 'Deleted', 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'],
+      renamed: ['file-symlink', 'Renamed', 'bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300'],
+      modified: ['file-pen', 'Changed', 'bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300'],
+    };
+
+    function diffStatBar(add, del) {
+      const total = add + del || 1, boxes = 5;
+      const g = Math.round(add / total * boxes), r = Math.min(boxes - g, Math.round(del / total * boxes));
+      return `<span class="inline-flex gap-px">${Array.from({ length: boxes }, (_, i) =>
+        `<span class="h-2 w-2 rounded-[2px] ${i < g ? 'bg-emerald-500' : i < g + r ? 'bg-rose-500' : 'bg-slate-300 dark:bg-slate-600'}"></span>`).join('')}</span>`;
+    }
+
     function diffHtml(diff) {
-      return diff.split('\n').map(line => {
-        let cls = 'text-slate-300';
-        if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')) cls = 'text-slate-400 font-semibold';
-        else if (line.startsWith('+')) cls = 'bg-emerald-500/15 text-emerald-300';
-        else if (line.startsWith('-')) cls = 'bg-rose-500/15 text-rose-300';
-        else if (line.startsWith('@@')) cls = 'text-sky-300';
-        return `<div class="${cls} px-3">${esc(line) || '&nbsp;'}</div>`;
+      const files = parseDiff(diff);
+      if (!files.length) return `<pre class="p-3 font-mono text-[11px]">${esc(diff)}</pre>`;
+      return files.map(f => {
+        const [icon, kindLabel, kindTone] = DIFF_KIND[f.kind];
+        const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/') + 1) : '';
+        const name = f.path.slice(dir.length);
+        const rows = f.binary ? '<div class="px-4 py-3 text-xs muted">Binary file — not shown.</div>' : f.rows.map(r => {
+          if (r.t === 'hunk') return `<tr class="bg-sky-50 text-sky-700 dark:bg-sky-500/10 dark:text-sky-300"><td colspan="3" class="px-3 py-1 text-[11px]">⋯ ${esc(r.text)}</td></tr>`;
+          const tone = r.t === 'add' ? 'bg-emerald-50 dark:bg-emerald-500/10' : r.t === 'del' ? 'bg-rose-50 dark:bg-rose-500/10' : '';
+          const sign = r.t === 'add' ? '<span class="text-emerald-600 dark:text-emerald-400">+</span>' : r.t === 'del' ? '<span class="text-rose-600 dark:text-rose-400">−</span>' : ' ';
+          return `<tr class="${tone}">
+            <td class="w-10 select-none border-r border-slate-200 px-2 text-right text-slate-400 dark:border-slate-700 dark:text-slate-500">${r.o ?? ''}</td>
+            <td class="w-10 select-none border-r border-slate-200 px-2 text-right text-slate-400 dark:border-slate-700 dark:text-slate-500">${r.n ?? ''}</td>
+            <td class="whitespace-pre px-2 text-slate-800 dark:text-slate-200">${sign} ${esc(r.text)}</td></tr>`;
+        }).join('');
+        return `
+          <details ${files.length <= 6 ? 'open' : ''} class="group/file overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
+            <summary class="flex cursor-pointer select-none flex-wrap items-center gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-700 dark:bg-slate-800/70">
+              <i data-lucide="chevron-right" class="h-3.5 w-3.5 shrink-0 text-slate-400 transition group-open/file:rotate-90"></i>
+              <i data-lucide="${icon}" class="h-3.5 w-3.5 shrink-0 text-slate-500"></i>
+              <span class="min-w-0 flex-1 truncate font-mono text-xs" title="${esc(f.path)}"><span class="muted">${esc(dir)}</span><span class="font-semibold">${esc(name)}</span></span>
+              <span class="chip ${kindTone}">${kindLabel}</span>
+              <span class="font-mono text-[11px]"><span class="text-emerald-600 dark:text-emerald-400">+${f.add}</span> <span class="text-rose-600 dark:text-rose-400">−${f.del}</span></span>
+              ${diffStatBar(f.add, f.del)}
+            </summary>
+            <div class="scroll-thin max-h-[28rem] overflow-auto"><table class="w-full min-w-max border-collapse font-mono text-[11.5px] leading-5">${rows}</table></div>
+          </details>`;
+      }).join('');
+    }
+
+    // The AI's final answer, split into its status, the short "what changed" part and its notes.
+    function summaryHtml(text) {
+      const m = text.match(/^\s*\**STATUS:\s*([A-Z_]+)\**\s*$/m);
+      if (!m) return `<div class="md">${renderMarkdown(text)}</div>`;
+      const notes = text.slice(0, m.index).trim();
+      const after = text.slice(m.index + m[0].length).trim();
+      const ready = m[1] === 'READY_FOR_REVIEW';
+      return `
+        <div class="rounded-lg border ${ready ? 'border-teal-200 bg-teal-50/60 dark:border-teal-500/30 dark:bg-teal-500/10' : 'border-violet-200 bg-violet-50/60 dark:border-violet-500/30 dark:bg-violet-500/10'} p-3">
+          <div class="mb-1.5 flex items-center gap-1.5 text-xs font-semibold ${ready ? 'text-teal-700 dark:text-teal-300' : 'text-violet-700 dark:text-violet-300'}">
+            <i data-lucide="${ready ? 'list-checks' : 'message-circle-question'}" class="h-3.5 w-3.5"></i>${ready ? 'What changed' : 'The AI needs an answer from you'}
+          </div>
+          <div class="md text-[13.5px]">${renderMarkdown(after || '_No details given._')}</div>
+        </div>
+        ${notes ? `
+          <details class="group mt-2">
+            <summary class="flex cursor-pointer select-none items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400">
+              <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> Full explanation from the AI
+            </summary>
+            <div class="md mt-2 rounded-lg bg-slate-50 p-3 text-[13.5px] dark:bg-slate-900/60">${renderMarkdown(notes)}</div>
+          </details>` : ''}`;
+    }
+
+    // Log lines come prefixed by the backend: → step, » AI message, ✓ done, ✗ problem, ● start.
+    function logHtml(logs) {
+      if (!logs) return '<span class="text-slate-500">Waiting for output…</span>';
+      return logs.replace(/\n$/, '').split('\n').map(line => {
+        const t = line.trimStart();
+        let cls = 'text-slate-400';
+        if (t.startsWith('→')) cls = 'text-sky-300';
+        else if (t.startsWith('»')) cls = 'text-slate-100';
+        else if (t.startsWith('✓')) cls = 'text-emerald-400 font-semibold';
+        else if (t.startsWith('✗') || t.startsWith('ERROR')) cls = 'text-rose-400';
+        else if (t.startsWith('●')) cls = 'text-violet-300 font-semibold';
+        return `<div class="${cls}">${esc(line) || '&nbsp;'}</div>`;
       }).join('');
     }
 
@@ -1261,7 +1433,9 @@
       if (!run) return '';
       const [tone, icon, label] = RUN_STYLES[run.status] || RUN_STYLES.FAILED;
       const running = run.status === 'RUNNING';
-      const files = (run.diff_text || '').split('\n').filter(l => l.startsWith('diff --git')).length;
+      const files = parseDiff(run.diff_text || '');
+      const add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
+      const steps = (run.logs || '').split('\n').filter(l => l.startsWith('→')).length;
       return `
         <div class="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700">
           <div class="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-700 dark:bg-slate-800/60">
@@ -1272,24 +1446,29 @@
             ${run.branch_name ? `<span class="chip bg-slate-100 font-mono text-slate-600 dark:bg-slate-700 dark:text-slate-300"><i data-lucide="git-branch" class="h-3 w-3"></i>${esc(run.branch_name)}</span>` : ''}
             <span class="ml-auto text-[11px] muted">${esc(run.started_at || '')}${run.finished_at ? ' → ' + esc(run.finished_at.slice(11)) : ''} UTC</span>
           </div>
-          <div class="space-y-3 p-4">
-            ${run.summary_text && !running ? `
-              <div>
-                <div class="mb-1 text-[11px] font-semibold uppercase tracking-wider muted">Summary</div>
-                <pre class="scroll-thin max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-50 p-3 font-sans text-sm leading-relaxed dark:bg-slate-900/60">${esc(run.summary_text)}</pre>
+          <div class="space-y-4 p-4">
+            ${running ? `
+              <div class="flex items-start gap-3 rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                <i data-lucide="loader-circle" class="mt-0.5 h-4 w-4 shrink-0 animate-spin text-emerald-600 dark:text-emerald-400"></i>
+                <div class="min-w-0">
+                  <div class="text-[11px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">Working on now${steps ? ` · step ${steps}` : ''}</div>
+                  <div class="mt-0.5 break-words text-sm font-medium">${esc(run.activity || 'Starting…')}</div>
+                </div>
               </div>` : ''}
-            <details ${running || !run.diff_text ? 'open' : ''} class="group">
+            ${run.summary_text && !running ? `<div>${summaryHtml(run.summary_text)}</div>` : ''}
+            <details ${running ? 'open' : ''} class="group">
               <summary class="flex cursor-pointer select-none items-center gap-1 text-[11px] font-semibold uppercase tracking-wider muted">
-                <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> Logs
+                <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> ${running ? 'Live activity' : 'Activity log'}${steps ? ` · ${steps} steps` : ''}
               </summary>
-              <pre id="aiRunLog" class="scroll-thin mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-slate-200">${esc(run.logs || 'Waiting for output…')}</pre>
+              <div id="aiRunLog" class="scroll-thin mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-3 font-mono text-[11px] leading-relaxed">${logHtml(run.logs)}</div>
             </details>
-            ${run.diff_text ? `
+            ${files.length ? `
               <details open class="group">
-                <summary class="flex cursor-pointer select-none items-center gap-1 text-[11px] font-semibold uppercase tracking-wider muted">
-                  <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> Git diff · ${files} file${files === 1 ? '' : 's'}
+                <summary class="flex cursor-pointer select-none flex-wrap items-center gap-1 text-[11px] font-semibold uppercase tracking-wider muted">
+                  <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> Files changed · ${files.length}
+                  <span class="ml-1 font-mono normal-case tracking-normal"><span class="text-emerald-600 dark:text-emerald-400">+${add}</span> <span class="text-rose-600 dark:text-rose-400">−${del}</span></span>
                 </summary>
-                <div class="scroll-thin mt-2 max-h-96 overflow-auto rounded-lg bg-slate-900 py-2 font-mono text-[11px] leading-relaxed"><div class="min-w-max">${diffHtml(run.diff_text)}</div></div>
+                <div class="mt-2 space-y-2">${diffHtml(run.diff_text)}</div>
               </details>` : ''}
           </div>
         </div>`;
@@ -1387,7 +1566,7 @@
                     <span class="font-semibold">${esc(c.author)}</span>
                     <span class="muted"> · ${esc((c.created_at || '').slice(0, 10))}</span>
                   </div>
-                  <pre class="whitespace-pre-wrap break-words px-3 py-2.5 font-sans text-sm leading-relaxed">${esc(c.body)}</pre>
+                  <div class="md px-3 py-2.5">${githubBodyHtml(c.body_html, c.body, 'No text.')}</div>
                 </div>
               </div>`).join('')
           : '<p class="text-sm muted">No comments on GitHub.</p>';
@@ -1423,7 +1602,7 @@
 
           <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/50">
             <div class="mb-2 text-xs font-semibold uppercase tracking-wider muted">Description</div>
-            <pre class="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed">${esc(iss.body_text || 'No description provided.')}</pre>
+            <div class="md">${githubBodyHtml(iss.body_html, iss.body_text, 'No description provided.')}</div>
           </div>
 
           <div class="space-y-3">
@@ -1648,6 +1827,14 @@
              </div>
              <div class="text-sm font-medium">${esc(queueData.active.repo_name)} #${queueData.active.issue_number}</div>
              <div class="mt-0.5 break-words text-xs muted">${esc(queueData.active.issue_title)}</div>
+             ${queueData.active.activity ? `
+               <div class="mt-2.5 flex items-start gap-1.5 rounded-lg bg-white/70 px-2.5 py-2 text-xs dark:bg-slate-900/40">
+                 <i data-lucide="activity" class="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"></i>
+                 <span class="min-w-0 break-words"><span class="font-semibold">Now:</span> ${esc(queueData.active.activity)}</span>
+               </div>` : ''}
+             <button onclick="toggleQueueDrawer(false); openIssueDetail(${queueData.active.issue_row_id})" class="mt-2 inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:underline dark:text-emerald-300">
+               <i data-lucide="eye" class="h-3 w-3"></i> Watch live
+             </button>
            </div>`
         : `<div class="flex items-start gap-3 rounded-xl border border-dashed border-slate-300 p-4 text-sm muted dark:border-slate-700">
              <i data-lucide="coffee" class="mt-0.5 h-4 w-4 shrink-0"></i>
@@ -1799,6 +1986,8 @@
           if (before !== snap()) openIssueDetail(openIssueId);
           else refreshAiRunSection(openIssueId);  // new log lines while the AI is running
         }
+      } else if (openIssueId) {
+        refreshAiRunSection(openIssueId);  // opened from the queue panel ("Watch live")
       }
       await loadQueue();
     }
