@@ -362,14 +362,23 @@
         </section>
 
         <section class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <label class="field-label" for="aiClaudeModel">Claude model name (optional)</label>
-            <input id="aiClaudeModel" type="text" autocomplete="off" placeholder="CLI default" class="input" />
+          <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="mb-2 flex items-center gap-1.5 text-sm font-semibold"><i data-lucide="sparkles" class="h-4 w-4 text-orange-500"></i>Claude</div>
+            <label class="field-label" for="aiClaudeModel">Model</label>
+            <input id="aiClaudeModel" type="text" list="claudeModelList" autocomplete="off" placeholder="CLI default — pick or type" class="input" />
+            <datalist id="claudeModelList"></datalist>
+            <label class="field-label mt-2.5" for="aiClaudeEffort">Effort</label>
+            <select id="aiClaudeEffort" class="input"></select>
           </div>
-          <div>
-            <label class="field-label" for="aiGeminiModel">Gemini model name (optional)</label>
-            <input id="aiGeminiModel" type="text" autocomplete="off" placeholder="CLI default" class="input" />
+          <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="mb-2 flex items-center gap-1.5 text-sm font-semibold"><i data-lucide="gem" class="h-4 w-4 text-sky-500"></i>Gemini</div>
+            <label class="field-label" for="aiGeminiModel">Model</label>
+            <input id="aiGeminiModel" type="text" list="geminiModelList" autocomplete="off" placeholder="CLI default — pick or type" class="input" />
+            <datalist id="geminiModelList"></datalist>
+            <label class="field-label mt-2.5" for="aiGeminiEffort">Effort</label>
+            <select id="aiGeminiEffort" class="input"></select>
           </div>
+          <p class="text-[11px] muted sm:col-span-2">Effort = how long the model thinks before acting: <b>low</b> is fastest and cheapest, <b>max</b> is the most thorough. Which levels work depends on the model. You can override both for a single task when you queue it.</p>
         </section>
 
         <section>
@@ -923,6 +932,7 @@
         PR_LINKED: 'bg-fuchsia-50 text-fuchsia-700 ring-1 ring-fuchsia-200 dark:bg-fuchsia-500/10 dark:text-fuchsia-300 dark:ring-fuchsia-500/30',
         PAUSED: 'bg-yellow-50 text-yellow-700 ring-1 ring-yellow-200 dark:bg-yellow-500/10 dark:text-yellow-300 dark:ring-yellow-500/30',
         CANCELLED: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30',
+        REJECTED: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30',
       };
       const cls = map[wf] || map.OPEN;
       return `<span class="chip ${cls}">${esc(String(wf || 'OPEN').replaceAll('_', ' '))}</span>`;
@@ -1008,16 +1018,16 @@
           actions = `<a href="${esc(prs[0].url)}" target="_blank" rel="noopener" class="btn-outline btn-sm"><i data-lucide="git-pull-request" class="h-3.5 w-3.5"></i>View PR</a>`;
         } else if (wf === 'RUNNING') {
           actions = `<span class="chip bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30"><i data-lucide="loader-circle" class="h-3 w-3 animate-spin"></i>AI working</span>`;
-        } else if (wf === 'PAUSED' || wf === 'CANCELLED') {
-          actions = `<button onclick="issueAction(${iss.id}, 'resume')" class="btn-success btn-sm"><i data-lucide="play" class="h-3.5 w-3.5"></i>Resume</button>`;
+        } else if (wf === 'READY_FOR_REVIEW' || wf === 'NEEDS_INPUT') {
+          actions = `<button onclick="openIssueDetail(${iss.id})" class="btn-primary btn-sm"><i data-lucide="${wf === 'NEEDS_INPUT' ? 'message-circle-question' : 'clipboard-check'}" class="h-3.5 w-3.5"></i>${wf === 'NEEDS_INPUT' ? 'Reply' : 'Review'}</button>`;
+        } else if (wf === 'PAUSED') {
+          actions = `<button onclick="issueAction(${iss.id}, 'resume')" class="btn-success btn-sm" title="Put it back in the AI queue"><i data-lucide="play" class="h-3.5 w-3.5"></i>Resume</button>`;
         } else if (wf === 'QUEUED' || wf === 'PENDING_DEBOUNCE') {
           actions = `
-            <button onclick="issueAction(${iss.id}, 'pause')" class="btn-outline btn-sm"><i data-lucide="pause" class="h-3.5 w-3.5"></i>Pause</button>
-            <button onclick="issueAction(${iss.id}, 'cancel')" class="btn-danger btn-sm"><i data-lucide="x" class="h-3.5 w-3.5"></i>Cancel</button>`;
+            <button onclick="issueAction(${iss.id}, 'pause')" class="btn-outline btn-sm" title="Keep it in the queue but skip it for now"><i data-lucide="pause" class="h-3.5 w-3.5"></i>Pause</button>
+            <button onclick="issueAction(${iss.id}, 'cancel')" class="btn-danger btn-sm" title="Take it out of the AI queue (nothing on GitHub changes)"><i data-lucide="x" class="h-3.5 w-3.5"></i>Remove</button>`;
         } else {
-          actions = `
-            <button onclick="issueAction(${iss.id}, 'queue')" class="btn-primary btn-sm"><i data-lucide="sparkles" class="h-3.5 w-3.5"></i>Queue AI</button>
-            <button onclick="issueAction(${iss.id}, 'pause')" class="btn-outline btn-sm"><i data-lucide="pause" class="h-3.5 w-3.5"></i>Pause</button>`;
+          actions = `<button onclick="openIssueDetail(${iss.id}, 'queue')" class="btn-primary btn-sm"><i data-lucide="sparkles" class="h-3.5 w-3.5"></i>Fix with AI</button>`;
         }
 
         return `
@@ -1275,6 +1285,12 @@
       document.querySelectorAll('input[name="aiDefaultProvider"]').forEach(r => { r.checked = r.value === aiStatus.default_ai_provider; });
       document.getElementById('aiClaudeModel').value = aiStatus.claude_model_name || '';
       document.getElementById('aiGeminiModel').value = aiStatus.gemini_model_name || '';
+      for (const key of ['claude', 'gemini']) {
+        const cap = key[0].toUpperCase() + key.slice(1);
+        document.getElementById(`${key}ModelList`).innerHTML = (aiStatus.cli[key].models || [])
+          .map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+        document.getElementById(`ai${cap}Effort`).innerHTML = effortOptions(aiStatus[`${key}_effort`] || '', 'CLI default');
+      }
       document.getElementById('aiRules').value = aiStatus.ai_rules || '';
       refreshIcons();
     }
@@ -1299,6 +1315,8 @@
             default_ai_provider: picked ? picked.value : 'claude',
             claude_model_name: document.getElementById('aiClaudeModel').value.trim(),
             gemini_model_name: document.getElementById('aiGeminiModel').value.trim(),
+            claude_effort: document.getElementById('aiClaudeEffort').value,
+            gemini_effort: document.getElementById('aiGeminiEffort').value,
             ai_rules: document.getElementById('aiRules').value,
           }),
         });
@@ -1315,6 +1333,8 @@
       READY_FOR_REVIEW: ['bg-teal-50 text-teal-700 ring-teal-200 dark:bg-teal-500/10 dark:text-teal-300 dark:ring-teal-500/30', 'circle-check', 'Ready for review'],
       NEEDS_INPUT: ['bg-violet-50 text-violet-700 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30', 'message-circle-question', 'Needs input'],
       FAILED: ['bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30', 'circle-x', 'Failed'],
+      REJECTED: ['bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30', 'thumbs-down', 'Rejected by you'],
+      CANCELLED: ['bg-slate-100 text-slate-600 ring-slate-200 dark:bg-slate-700/50 dark:text-slate-300 dark:ring-slate-600', 'square', 'Stopped by you'],
       INTERRUPTED: ['bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30', 'circle-pause', 'Interrupted'],
     };
 
@@ -1442,7 +1462,7 @@
             <i data-lucide="bot" class="h-4 w-4 text-violet-500"></i>
             <span class="text-xs font-semibold uppercase tracking-wider muted">Latest AI run</span>
             <span class="chip ring-1 ${tone}"><i data-lucide="${icon}" class="h-3 w-3 ${running ? 'animate-spin' : ''}"></i>${label}</span>
-            <span class="chip bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">${esc(providerLabel(run.provider))}</span>
+            <span class="chip bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">${esc(providerLabel(run.provider))}${run.model ? ' · ' + esc(run.model) : ''}${run.effort ? ' · ' + esc(run.effort) : ''}</span>
             ${run.branch_name ? `<span class="chip bg-slate-100 font-mono text-slate-600 dark:bg-slate-700 dark:text-slate-300"><i data-lucide="git-branch" class="h-3 w-3"></i>${esc(run.branch_name)}</span>` : ''}
             <span class="ml-auto text-[11px] muted">${esc(run.started_at || '')}${run.finished_at ? ' → ' + esc(run.finished_at.slice(11)) : ''} UTC</span>
           </div>
@@ -1455,7 +1475,14 @@
                   <div class="mt-0.5 break-words text-sm font-medium">${esc(run.activity || 'Starting…')}</div>
                 </div>
               </div>` : ''}
+            ${run.instructions || JSON.parse(run.attachments_json || '[]').length ? `
+              <div class="rounded-lg bg-slate-50 p-3 text-xs dark:bg-slate-900/60">
+                <div class="mb-1 flex items-center gap-1.5 font-semibold muted"><i data-lucide="message-square-quote" class="h-3.5 w-3.5"></i>Your instructions for this attempt</div>
+                <div class="whitespace-pre-wrap break-words">${esc(run.instructions || '')}</div>
+                ${JSON.parse(run.attachments_json || '[]').length ? `<div class="mt-1 muted">+ ${JSON.parse(run.attachments_json).length} image(s)</div>` : ''}
+              </div>` : ''}
             ${run.summary_text && !running ? `<div>${summaryHtml(run.summary_text)}</div>` : ''}
+            ${getChangesHtml(run)}
             <details ${running ? 'open' : ''} class="group">
               <summary class="flex cursor-pointer select-none items-center gap-1 text-[11px] font-semibold uppercase tracking-wider muted">
                 <i data-lucide="chevron-right" class="h-3.5 w-3.5 transition group-open:rotate-90"></i> ${running ? 'Live activity' : 'Activity log'}${steps ? ` · ${steps} steps` : ''}
@@ -1470,6 +1497,7 @@
                 </summary>
                 <div class="mt-2 space-y-2">${diffHtml(run.diff_text)}</div>
               </details>` : ''}
+            ${earlierRunsHtml()}
           </div>
         </div>`;
     }
@@ -1491,6 +1519,7 @@
       if (!box) return;
       const data = await api(`/api/issues/${issueId}?comments=false`);
       if (issueId !== openIssueId) return;
+      if (drawerData) Object.assign(drawerData, { ai_run: data.ai_run, earlier_runs: data.earlier_runs });
       const html = aiRunHtml(data.ai_run);
       if (box.dataset.last === html) return;
       const old = document.getElementById('aiRunLog');
@@ -1514,7 +1543,9 @@
           if (idx !== -1) activeIssues[idx] = res.issue;
           renderIssues();
         }
-        toast(`Issue updated: ${action}`);
+        toast(ACTION_TOASTS[action] || `Issue updated: ${action}`);
+        if (openIssueId === issueId) openIssueDetail(issueId);
+        return res;
       } catch (e) {
         toast(e.message);
         // The server may have changed the issue (e.g. marked it "PR linked"), so refresh.
@@ -1523,9 +1554,286 @@
       }
     }
 
+    // ---- Issue drawer: what you can do with the AI, depending on the issue's state ----
+    const ACTION_TOASTS = {
+      queue: 'Added to the AI queue', pause: 'Paused — it stays in the queue', resume: 'Back in the AI queue',
+      cancel: 'Removed from the AI queue', stop: 'AI stopped — its unfinished changes were thrown away',
+      reject: 'AI changes rejected', push: 'Branch pushed to GitHub',
+    };
+    let drawerData = null;   // last /api/issues/{id} response for the open issue
+    let aiForm = newAiForm(null);
+
+    function newAiForm(issueId) {
+      return { issueId, mode: '', provider: '', model: '', effort: '', text: '', images: [], busy: false };
+    }
+
+    function effortOptions(selected, defaultLabel) {
+      const levels = (aiStatus && aiStatus.cli.claude.efforts) || ['low', 'medium', 'high', 'xhigh', 'max'];
+      return `<option value="">${esc(defaultLabel)}</option>` + levels.map(l =>
+        `<option value="${l}" ${l === selected ? 'selected' : ''}>${l[0].toUpperCase() + l.slice(1)}</option>`).join('');
+    }
+
+    function formProvider() { return aiForm.provider || effectiveProvider(); }
+
+    function modelSelectHtml() {
+      const provider = formProvider();
+      const models = (aiStatus && aiStatus.cli[provider] && aiStatus.cli[provider].models) || [];
+      const def = (aiStatus && aiStatus[`${provider}_model_name`]) || 'CLI default';
+      const list = models.some(m => m.id === aiForm.model) || !aiForm.model ? models : [{ id: aiForm.model, label: aiForm.model }, ...models];
+      return `<option value="">Default (${esc(def)})</option>` + list.map(m =>
+        `<option value="${esc(m.id)}" ${m.id === aiForm.model ? 'selected' : ''}>${esc(m.label)}</option>`).join('');
+    }
+
+    const FORM_COPY = {
+      queue: { title: 'Ask the AI to fix this issue', textLabel: 'Extra instructions (optional)',
+               placeholder: 'Anything the AI should know: where the bug is, how it should look, what not to touch… You can paste screenshots here.',
+               submit: 'Queue AI', icon: 'sparkles' },
+      retry: { title: 'Reject these changes and try again', textLabel: 'What should the AI do differently? (optional)',
+               placeholder: 'e.g. "Keep the old button colour", "The Reject button must also appear on the Arabic screen"… You can paste screenshots here.',
+               submit: 'Reject & try again', icon: 'rotate-ccw' },
+      answer: { title: 'Reply to the AI and run it again', textLabel: 'Your answer / instructions',
+                placeholder: 'Answer its question or tell it what to do next. You can paste screenshots here.',
+                submit: 'Send & run again', icon: 'send' },
+    };
+
+    function aiFormHtml() {
+      const copy = FORM_COPY[aiForm.mode];
+      const provider = formProvider();
+      const effortDef = (aiStatus && aiStatus[`${provider}_effort`]) || 'CLI default';
+      return `
+        <div class="mt-3 space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 dark:border-indigo-500/30 dark:bg-indigo-500/10">
+          <div class="flex items-center gap-2 text-sm font-semibold text-indigo-800 dark:text-indigo-200"><i data-lucide="${copy.icon}" class="h-4 w-4"></i>${copy.title}</div>
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <label class="block"><span class="field-label">AI</span>
+              <select class="input" onchange="aiForm.provider = this.value; aiForm.model = ''; aiForm.effort = ''; renderIssueActions()">
+                <option value="" ${!aiForm.provider ? 'selected' : ''}>Default (${esc(providerLabel(effectiveProvider()))})</option>
+                <option value="claude" ${aiForm.provider === 'claude' ? 'selected' : ''}>Claude</option>
+                <option value="gemini" ${aiForm.provider === 'gemini' ? 'selected' : ''}>Gemini</option>
+              </select></label>
+            <label class="block"><span class="field-label">Model</span>
+              <select class="input" onchange="aiForm.model = this.value">${modelSelectHtml()}</select></label>
+            <label class="block"><span class="field-label">Effort</span>
+              <select class="input" onchange="aiForm.effort = this.value">${effortOptions(aiForm.effort, `Default (${effortDef})`)}</select></label>
+          </div>
+          <label class="block"><span class="field-label">${copy.textLabel}</span>
+            <textarea id="aiFormText" rows="4" class="input" placeholder="${esc(copy.placeholder)}"
+              oninput="aiForm.text = this.value" onpaste="onAiFormPaste(event)">${esc(aiForm.text)}</textarea></label>
+          <div>
+            <div class="flex flex-wrap items-center gap-2">
+              ${aiForm.images.map((img, i) => `
+                <div class="group relative h-16 w-16 overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700">
+                  <img src="${img.data}" alt="${esc(img.name)}" class="h-full w-full object-cover" />
+                  <button onclick="aiForm.images.splice(${i}, 1); renderIssueActions()" title="Remove" class="absolute right-0.5 top-0.5 rounded-full bg-slate-900/70 p-0.5 text-white"><i data-lucide="x" class="h-3 w-3"></i></button>
+                </div>`).join('')}
+              ${aiForm.images.length < 6 ? `
+                <label class="flex h-16 cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-slate-300 px-3 text-xs muted hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-600">
+                  <i data-lucide="image-plus" class="h-4 w-4"></i> Add images
+                  <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" onchange="addAiFormImages(this.files); this.value = ''" />
+                </label>` : ''}
+            </div>
+            <p class="mt-1 text-[11px] muted">Up to 6 images (screenshots, mock-ups). The AI opens and looks at them. Images in the GitHub issue are given to it automatically.</p>
+          </div>
+          <div class="flex flex-wrap items-center justify-end gap-2">
+            <button onclick="aiForm.mode = ''; renderIssueActions()" class="btn-outline">Back</button>
+            <button onclick="submitAiForm()" ${aiForm.busy ? 'disabled' : ''} class="${aiForm.mode === 'queue' ? 'btn-primary' : 'btn bg-rose-600 text-white hover:bg-rose-500'}">
+              <i data-lucide="${aiForm.busy ? 'loader-circle' : copy.icon}" class="h-4 w-4 ${aiForm.busy ? 'animate-spin' : ''}"></i>${copy.submit}
+            </button>
+          </div>
+        </div>`;
+    }
+
+    // A bar explaining the state, with only the buttons that make sense in it.
+    function issueActionsHtml() {
+      if (!drawerData) return '';
+      const iss = drawerData.issue, run = drawerData.ai_run;
+      const st = iss.workflow_status;
+      const blocked = activePrs(iss).length > 0;
+      const bar = (tone, icon, title, text, buttons) => `
+        <div class="rounded-xl border p-4 ${tone}">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <div class="flex min-w-0 flex-1 items-start gap-2.5">
+              <i data-lucide="${icon}" class="mt-0.5 h-4 w-4 shrink-0 ${icon === 'loader-circle' ? 'animate-spin' : ''}"></i>
+              <div class="min-w-0"><div class="text-sm font-semibold">${title}</div><div class="text-xs opacity-80">${text}</div></div>
+            </div>
+            ${aiForm.mode || !buttons ? '' : `<div class="flex flex-wrap gap-2">${buttons}</div>`}
+          </div>
+          ${aiForm.mode ? aiFormHtml() : ''}
+        </div>`;
+      const btn = (label, icon, onclick, cls = 'btn-outline', title = '') =>
+        `<button onclick="${onclick}" class="${cls}" ${title ? `title="${esc(title)}"` : ''}><i data-lucide="${icon}" class="h-4 w-4"></i>${label}</button>`;
+      const neutral = 'border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-800/50';
+      const id = iss.id;
+
+      if (blocked && st !== 'RUNNING') {
+        return bar('border-fuchsia-200 bg-fuchsia-50/60 text-fuchsia-900 dark:border-fuchsia-500/30 dark:bg-fuchsia-500/10 dark:text-fuchsia-100',
+          'git-pull-request', 'A pull request already exists', 'The AI won\'t start on this issue (see the linked pull requests below).', '');
+      }
+      if (st === 'RUNNING') {
+        return bar('border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-100',
+          'loader-circle', 'The AI is working on this now', 'Follow along below. Stop ends the run and throws away its unfinished changes.',
+          btn('Stop AI', 'square', `stopAi(${id})`, 'btn-danger'));
+      }
+      if (st === 'QUEUED' || st === 'PENDING_DEBOUNCE') {
+        return bar('border-sky-200 bg-sky-50/70 text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-100',
+          'list-ordered', 'Waiting in the AI queue', 'Pause keeps its place but skips it for now. Remove takes it out of the queue (nothing on GitHub changes).',
+          btn('Pause', 'pause', `issueAction(${id}, 'pause')`) + btn('Remove from queue', 'x', `issueAction(${id}, 'cancel')`, 'btn-danger'));
+      }
+      if (st === 'PAUSED') {
+        return bar('border-yellow-200 bg-yellow-50/70 text-yellow-900 dark:border-yellow-500/30 dark:bg-yellow-500/10 dark:text-yellow-100',
+          'pause', 'Paused in the queue', 'Resume puts it back in line. Remove takes it out of the queue.',
+          btn('Resume', 'play', `issueAction(${id}, 'resume')`, 'btn-success') + btn('Remove from queue', 'x', `issueAction(${id}, 'cancel')`, 'btn-danger'));
+      }
+      const hasResult = run && !['RUNNING', 'REJECTED', 'CANCELLED', 'INTERRUPTED'].includes(run.status);
+      if (st === 'READY_FOR_REVIEW' && hasResult) {
+        return bar('border-teal-200 bg-teal-50/70 text-teal-900 dark:border-teal-500/30 dark:bg-teal-500/10 dark:text-teal-100',
+          'clipboard-check', 'Review the AI\'s changes', 'Happy? Get the changes below and open a pull request. Not happy? Reject them, with or without new instructions.',
+          btn('Reject & try again', 'rotate-ccw', `openAiForm('retry')`, 'btn-outline') + btn('Reject', 'thumbs-down', `rejectAi(${id})`, 'btn-danger', 'Throw the changes away without running the AI again'));
+      }
+      if (st === 'NEEDS_INPUT' && hasResult) {
+        const failed = run.status === 'FAILED';
+        return bar('border-violet-200 bg-violet-50/70 text-violet-900 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-100',
+          failed ? 'circle-x' : 'message-circle-question',
+          failed ? 'The AI run failed' : 'The AI needs your input',
+          failed ? 'See the activity log below for the error, then try again.' : 'Read its question below, then reply. Dismiss throws its result away.',
+          btn(failed ? 'Try again' : 'Reply & run again', failed ? 'rotate-ccw' : 'send', `openAiForm('answer')`, 'btn-primary') + btn('Dismiss', 'x', `rejectAi(${id})`, 'btn-outline'));
+      }
+      const label = { REJECTED: 'You rejected the AI\'s last attempt', CANCELLED: 'Not in the AI queue', OPEN: 'Not handled by the AI yet' }[st] || 'Ask the AI to fix this';
+      return bar(neutral, 'sparkles', label, 'Queue it for the AI. You can pick the model and effort and add instructions or screenshots.',
+        aiForm.mode ? '' : btn('Fix with AI…', 'sparkles', `openAiForm('queue')`, 'btn-primary'));
+    }
+
+    function renderIssueActions() {
+      const box = document.getElementById('issueActions');
+      if (!box) return;
+      box.innerHTML = issueActionsHtml();
+      refreshIcons();
+    }
+
+    function openAiForm(mode) {
+      aiForm.mode = mode;
+      renderIssueActions();
+      setTimeout(() => document.getElementById('aiFormText')?.focus(), 30);
+    }
+
+    // Shrink screenshots before upload (long side ≤ 1600 px) to keep requests small.
+    async function imageToDataUrl(file) {
+      const bitmap = await createImageBitmap(file);
+      const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+      if (scale === 1 && file.size < 1.5e6) {
+        return await new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(file); });
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(bitmap.width * scale); canvas.height = Math.round(bitmap.height * scale);
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.85);
+    }
+
+    async function addAiFormImages(files) {
+      for (const file of Array.from(files || [])) {
+        if (!file.type.startsWith('image/')) continue;
+        if (aiForm.images.length >= 6) { toast('Up to 6 images'); break; }
+        try { aiForm.images.push({ name: file.name || 'pasted.png', data: await imageToDataUrl(file) }); }
+        catch (e) { toast(`Could not read ${file.name}`); }
+      }
+      renderIssueActions();
+    }
+
+    function onAiFormPaste(e) {
+      const files = Array.from(e.clipboardData?.files || []).filter(f => f.type.startsWith('image/'));
+      if (files.length) { e.preventDefault(); addAiFormImages(files); }
+    }
+
+    async function submitAiForm() {
+      const id = drawerData.issue.id;
+      const body = {
+        ai_provider: aiForm.provider, ai_model: aiForm.model, ai_effort: aiForm.effort,
+        instructions: aiForm.text, images: aiForm.images,
+      };
+      aiForm.busy = true; renderIssueActions();
+      const action = aiForm.mode === 'queue' ? 'queue' : 'reject';
+      const res = await issueAction(id, action, action === 'reject' ? { ...body, retry: true, delete_remote: true } : body);
+      if (res) aiForm = newAiForm(id); else aiForm.busy = false;
+      renderIssueActions();
+    }
+
+    async function rejectAi(id) {
+      const run = drawerData && drawerData.ai_run;
+      const where = run && run.pushed ? ' Its branch is also deleted on GitHub.' : '';
+      if (!confirm(`Throw away the AI's changes for this issue?${where} The issue is not closed; you can queue it again later.`)) return;
+      await issueAction(id, 'reject', { retry: false, delete_remote: true });
+    }
+
+    async function stopAi(id) {
+      if (!confirm('Stop the AI now? The changes it has made so far are thrown away.')) return;
+      await issueAction(id, 'stop');
+    }
+
+    // ---- Getting the AI's changes onto your computer ----------------------------
+    function downloadPatch() {
+      const run = drawerData.ai_run, iss = drawerData.issue;
+      const blob = new Blob([run.diff_text.endsWith('\n') ? run.diff_text : run.diff_text + '\n'], { type: 'text/x-diff' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `issue-${iss.issue_number}.patch`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }
+
+    function copyText(btn, text) {
+      navigator.clipboard.writeText(text).then(() => {
+        const old = btn.innerHTML; btn.textContent = 'Copied';
+        setTimeout(() => { btn.innerHTML = old; refreshIcons(); }, 1200);
+      }, () => toast('Copy failed'));
+    }
+
+    function commandBox(cmd) {
+      return `<div class="flex items-start gap-2 rounded-lg bg-slate-900 px-3 py-2 font-mono text-[11.5px] text-slate-100">
+        <code class="min-w-0 flex-1 whitespace-pre-wrap break-all">${esc(cmd)}</code>
+        <button onclick="copyText(this, ${esc(JSON.stringify(cmd))})" class="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"><i data-lucide="copy" class="h-3 w-3"></i>Copy</button>
+      </div>`;
+    }
+
+    function getChangesHtml(run) {
+      if (!drawerData || !run || !run.diff_text || !['READY_FOR_REVIEW', 'NEEDS_INPUT'].includes(run.status)) return '';
+      const iss = drawerData.issue, repo = drawerData.repo || {};
+      const branch = run.branch_name || `fix/issue-${iss.issue_number}`;
+      const patch = `issue-${iss.issue_number}.patch`;
+      const dl = `<button onclick="downloadPatch()" class="btn-outline btn-sm"><i data-lucide="download" class="h-3.5 w-3.5"></i>Download .patch</button>`;
+      let head, body;
+      if (run.pushed) {
+        const compare = `https://github.com/${iss.github_owner}/${iss.github_repo}/compare/${encodeURIComponent(repo.default_branch || 'main')}...${encodeURIComponent(branch)}?expand=1`;
+        head = ['circle-check', 'text-emerald-700 dark:text-emerald-300', `On GitHub as branch ${branch}`];
+        body = `<p class="text-xs muted">Get it on your computer:</p>${commandBox(`git fetch origin\ngit switch ${branch}`)}
+          <div class="flex flex-wrap gap-2"><a href="${esc(compare)}" target="_blank" rel="noopener" class="btn-primary btn-sm"><i data-lucide="git-pull-request-create" class="h-3.5 w-3.5"></i>Create pull request</a>${dl}</div>`;
+      } else if (run.committed) {
+        head = ['triangle-alert', 'text-amber-700 dark:text-amber-300', 'Only on the server — not on GitHub yet'];
+        body = `<p class="text-xs muted">The AI committed its work on <code>${esc(branch)}</code> in the server's copy of the repo, so <code>git pull</code> on your computer doesn't see it. Push it to GitHub, or apply the patch locally.</p>
+          <div class="flex flex-wrap gap-2"><button onclick="issueAction(${iss.id}, 'push')" class="btn-primary btn-sm"><i data-lucide="upload" class="h-3.5 w-3.5"></i>Push branch to GitHub</button>${dl}</div>
+          <p class="text-[11px] muted">To apply the patch: put it in your repo folder, then</p>${commandBox(`git switch -c ${branch}\ngit apply ${patch}`)}`;
+      } else {
+        head = ['info', 'text-slate-600 dark:text-slate-300', 'Not committed — available as a patch'];
+        body = `<p class="text-xs muted">This repo has <b>Allow local add &amp; commit</b> off, so the changes were not saved as a commit. Download the patch and apply it in your repo folder:</p>
+          <div class="flex flex-wrap gap-2">${dl}</div>${commandBox(`git switch -c ${branch}\ngit apply ${patch}`)}`;
+      }
+      return `
+        <div class="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+          <div class="flex items-center gap-1.5 text-sm font-semibold ${head[1]}"><i data-lucide="${head[0]}" class="h-4 w-4"></i>${esc(head[2])}</div>
+          ${body}
+        </div>`;
+    }
+
+    function earlierRunsHtml() {
+      const runs = (drawerData && drawerData.earlier_runs) || [];
+      if (!runs.length) return '';
+      return `<div class="text-[11px] muted"><span class="font-semibold uppercase tracking-wider">Earlier attempts:</span> ${runs.map(r => {
+        const [, , label] = RUN_STYLES[r.status] || [0, 0, r.status];
+        return `${esc((r.started_at || '').slice(0, 16))} · ${esc(providerLabel(r.provider))}${r.model ? ' ' + esc(r.model) : ''} · ${esc(label)}`;
+      }).join(' &nbsp;|&nbsp; ')}<br><span>The AI is told what earlier attempts did and why they were rejected.</span></div>`;
+    }
+
     let openIssueId = null;
 
-    async function openIssueDetail(issueId) {
+    async function openIssueDetail(issueId, openForm) {
       openIssueId = issueId;
       showOverlay('issueDrawerBackdrop', true);
       showOverlay('issueDrawer', true);
@@ -1539,7 +1847,11 @@
 
       try {
         const data = await api(`/api/issues/${issueId}`);
+        if (issueId !== openIssueId) return;
         const iss = data.issue;
+        drawerData = data;
+        if (aiForm.issueId !== issueId) aiForm = newAiForm(issueId);
+        if (openForm) aiForm.mode = openForm;
         document.getElementById('detailTitle').textContent = `#${iss.issue_number} ${iss.title}`;
         const blocked = activePrs(iss).length > 0;
         const prsHtml = (iss.linked_prs || []).length ? `
@@ -1581,20 +1893,9 @@
                 Open on GitHub <i data-lucide="external-link" class="h-3 w-3"></i>
               </a>
             </div>
-            <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
-              <div class="col-span-2 flex overflow-hidden rounded-lg shadow-sm sm:col-span-1">
-                <button onclick="issueAction(${iss.id}, 'queue', { ai_provider: document.getElementById('detailAiProvider').value })" ${blocked ? 'disabled title="A pull request already exists for this issue"' : ''} class="btn-primary flex-1 rounded-r-none shadow-none"><i data-lucide="sparkles" class="h-4 w-4"></i>Queue AI</button>
-                <select id="detailAiProvider" title="Model for this task" class="border-0 border-l border-indigo-500 bg-indigo-600 py-0 pl-2 pr-7 text-xs font-medium text-white focus:ring-2 focus:ring-indigo-300 disabled:opacity-50" ${blocked ? 'disabled' : ''}>
-                  <option value="">Default (${esc(providerLabel(effectiveProvider()))})</option>
-                  <option value="claude">Claude</option>
-                  <option value="gemini">Gemini</option>
-                </select>
-              </div>
-              <button onclick="issueAction(${iss.id}, 'pause')" class="btn-outline"><i data-lucide="pause" class="h-4 w-4"></i>Pause</button>
-              <button onclick="issueAction(${iss.id}, 'cancel')" class="btn-danger"><i data-lucide="x" class="h-4 w-4"></i>Cancel</button>
-              <button onclick="issueAction(${iss.id}, 'resume')" class="btn-outline text-emerald-600 dark:text-emerald-400"><i data-lucide="play" class="h-4 w-4"></i>Resume</button>
-            </div>
           </div>
+
+          <div id="issueActions">${issueActionsHtml()}</div>
 
           ${prsHtml}
 
@@ -1983,7 +2284,9 @@
         populateLabelFilter();
         renderIssues();
         if (openIssueId) {
-          if (before !== snap()) openIssueDetail(openIssueId);
+          const statusOf = () => (activeIssues.find(i => i.id === openIssueId) || {}).workflow_status;
+          // Don't wipe a half-written reply form unless the issue's state really changed.
+          if (before !== snap() && !(aiForm.mode && JSON.parse(before || '{}').workflow_status === statusOf())) openIssueDetail(openIssueId);
           else refreshAiRunSection(openIssueId);  // new log lines while the AI is running
         }
       } else if (openIssueId) {

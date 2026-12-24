@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -195,6 +196,15 @@ def init_db() -> None:
         _ensure_column(conn, "repos", "ai_provider", "TEXT DEFAULT ''")
         _ensure_column(conn, "job_queue", "ai_provider", "TEXT DEFAULT ''")
         _ensure_column(conn, "ai_runs", "activity", "TEXT DEFAULT ''")
+        _ensure_column(conn, "ai_runs", "committed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "ai_runs", "pushed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "ai_runs", "model", "TEXT DEFAULT ''")
+        _ensure_column(conn, "ai_runs", "effort", "TEXT DEFAULT ''")
+        _ensure_column(conn, "ai_runs", "instructions", "TEXT DEFAULT ''")
+        _ensure_column(conn, "ai_runs", "attachments_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "job_queue", "ai_model", "TEXT DEFAULT ''")
+        _ensure_column(conn, "job_queue", "ai_effort", "TEXT DEFAULT ''")
+        _ensure_column(conn, "job_queue", "attachments_json", "TEXT NOT NULL DEFAULT '[]'")
         conn.commit()
     finally:
         conn.close()
@@ -408,6 +418,9 @@ def enqueue_issue(
     user_prompt: str | None = None,
     conn: sqlite3.Connection | None = None,
     ai_provider: str | None = None,
+    ai_model: str | None = None,
+    ai_effort: str | None = None,
+    attachments: list[str] | None = None,
 ) -> int:
     own = conn is None
     if own:
@@ -431,11 +444,18 @@ def enqueue_issue(
             (issue_row_id,),
         ).fetchone()
         if existing:
-            if ai_provider is not None:
-                # Re-queueing with a different model just changes the waiting job's model.
+            # Queueing again while it waits just updates the waiting job's options.
+            updates = {
+                "ai_provider": ai_provider, "ai_model": ai_model, "ai_effort": ai_effort,
+                "user_prompt": user_prompt,
+                "attachments_json": json.dumps(attachments) if attachments is not None else None,
+            }
+            updates = {k: v for k, v in updates.items() if v is not None}
+            if updates:
                 conn.execute(
-                    "UPDATE job_queue SET ai_provider = ? WHERE id = ? AND status = 'WAITING'",
-                    (ai_provider, existing["id"]),
+                    f"UPDATE job_queue SET {', '.join(f'{k} = ?' for k in updates)} "
+                    "WHERE id = ? AND status = 'WAITING'",
+                    (*updates.values(), existing["id"]),
                 )
                 if own:
                     conn.commit()
@@ -443,10 +463,12 @@ def enqueue_issue(
         pos = _next_queue_position(conn)
         cur = conn.execute(
             """
-            INSERT INTO job_queue (repo_id, issue_row_id, job_type, priority, position, is_manual, user_prompt, ai_provider, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'WAITING')
+            INSERT INTO job_queue (repo_id, issue_row_id, job_type, priority, position, is_manual,
+                                   user_prompt, ai_provider, ai_model, ai_effort, attachments_json, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'WAITING')
             """,
-            (repo_id, issue_row_id, job_type, priority, pos, int(is_manual), user_prompt, ai_provider or ""),
+            (repo_id, issue_row_id, job_type, priority, pos, int(is_manual), user_prompt,
+             ai_provider or "", ai_model or "", ai_effort or "", json.dumps(attachments or [])),
         )
         conn.execute(
             "UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?",
@@ -787,7 +809,7 @@ def get_issue(issue_row_id: int) -> dict | None:
         conn.close()
 
 
-def set_issue_workflow(issue_row_id: int, action: str, ai_provider: str | None = None) -> dict | None:
+def set_issue_workflow(issue_row_id: int, action: str, ai_provider: str | None = None, **queue_options) -> dict | None:
     conn = get_conn()
     try:
         row = conn.execute(
@@ -845,11 +867,12 @@ def set_issue_workflow(issue_row_id: int, action: str, ai_provider: str | None =
             enqueue_issue(
                 int(row["repo_id"]),
                 issue_row_id,
-                job_type="INITIAL_FIX",
-                priority=2,
+                job_type=queue_options.pop("job_type", "INITIAL_FIX"),
+                priority=queue_options.pop("priority", 2),
                 is_manual=True,
                 conn=conn,
                 ai_provider=ai_provider,
+                **queue_options,
             )
         conn.commit()
         return get_issue(issue_row_id)
@@ -973,6 +996,89 @@ def set_ai_run_activity(run_id: int, activity: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def set_ai_run_options(run_id: int, **fields) -> None:
+    """Record what a run used or did: model, effort, instructions, attachments_json,
+    committed, pushed."""
+    allowed = {"model", "effort", "instructions", "attachments_json", "committed", "pushed"}
+    fields = {k: v for k, v in fields.items() if k in allowed}
+    if not fields:
+        return
+    conn = get_conn()
+    try:
+        conn.execute(
+            f"UPDATE ai_runs SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+            (*fields.values(), run_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_ai_runs(issue_id: int, limit: int = 5) -> list[dict]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM ai_runs WHERE issue_row_id = ? ORDER BY id DESC LIMIT ?", (issue_id, limit)
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def reject_ai_run(run_id: int, issue_row_id: int) -> None:
+    """You rejected the AI's work: the run is marked REJECTED and the issue goes to
+    REJECTED (it is not picked up again automatically; you can queue it again)."""
+    conn = get_conn()
+    try:
+        now = utc_now()
+        conn.execute("UPDATE ai_runs SET status = 'REJECTED' WHERE id = ?", (run_id,))
+        conn.execute(
+            "UPDATE issues SET workflow_status = 'REJECTED', branch_name = NULL, ai_question = NULL, "
+            "updated_at = ? WHERE id = ?",
+            (now, issue_row_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def search_history(repo_id: int, issue_number: int, title: str, limit: int = 6) -> list[dict]:
+    """Commits on the default branch that mention this issue (#123), then commits
+    whose message or files look related to the title."""
+    conn = get_conn()
+    try:
+        found: dict[str, dict] = {}
+        rows = conn.execute(
+            "SELECT ref_id, title, body, files_changed FROM history_fts "
+            "WHERE repo_id = ? AND history_fts MATCH ? LIMIT ?",
+            (repo_id, f'"#{issue_number}" OR "{issue_number}"', limit),
+        ).fetchall()
+        for r in rows:
+            text = f"{r['title']} {r['body']}"
+            if re.search(rf"#{issue_number}\b", text):
+                found[r["ref_id"]] = {**dict(r), "mentions_issue": True}
+        words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", title or "") if w.lower() not in _STOP_WORDS][:8]
+        if words:
+            query = " OR ".join(f'"{w}"' for w in words)
+            try:
+                rows = conn.execute(
+                    "SELECT ref_id, title, body, files_changed FROM history_fts "
+                    "WHERE repo_id = ? AND history_fts MATCH ? ORDER BY rank LIMIT ?",
+                    (repo_id, query, limit),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            for r in rows:
+                found.setdefault(r["ref_id"], {**dict(r), "mentions_issue": False})
+        return list(found.values())[:limit]
+    finally:
+        conn.close()
+
+
+_STOP_WORDS = {"from", "with", "that", "this", "when", "should", "have", "into", "missing",
+               "issue", "error", "page", "need", "needs", "and", "the", "for", "are", "not"}
 
 
 def finish_ai_run(

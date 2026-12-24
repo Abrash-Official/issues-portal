@@ -11,6 +11,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import ai_runner
+import attachments
+import git_ops
 import claude_auth
 import gemini_auth
 import db
@@ -171,7 +173,9 @@ async def lifespan(_app: FastAPI):
     db.init_db()
     REPOS_DIR.mkdir(parents=True, exist_ok=True)
     task = asyncio.create_task(live_poller())
+    global _worker
     worker = IssueWorker(git_lock=_git_lock)
+    _worker = worker
     worker.start()
     try:
         yield
@@ -182,6 +186,8 @@ async def lifespan(_app: FastAPI):
         await claude_auth.cancel_login()
         await gemini_auth.cancel_login()
 
+
+_worker: IssueWorker | None = None
 
 app = FastAPI(title="Issue Automation Portal", lifespan=lifespan)
 
@@ -233,12 +239,21 @@ class UpdateRepoBody(BaseModel):
 
 class QueueIssueBody(BaseModel):
     ai_provider: str | None = None  # per-task override; None/"" = repo or global default
+    ai_model: str | None = None     # per-task model; "" = the provider's default from AI Models
+    ai_effort: str | None = None    # low | medium | high | xhigh | max; "" = default
+    instructions: str | None = None  # extra prompt from you for this attempt
+    images: list[dict] | None = None  # [{"name", "data": "data:image/png;base64,..."}]
+    # Only for "reject":
+    retry: bool = False             # queue a new attempt with the instructions/images above
+    delete_remote: bool = True      # also delete the bot's branch on GitHub if it was pushed
 
 
 class AiConfigBody(BaseModel):
     default_ai_provider: str = "claude"
     claude_model_name: str | None = None
     gemini_model_name: str | None = None
+    claude_effort: str | None = None
+    gemini_effort: str | None = None
     ai_rules: str | None = None
 
 
@@ -283,6 +298,8 @@ async def api_ai_status():
         "default_ai_provider": provider if provider in db.VALID_AI_PROVIDERS else "claude",
         "claude_model_name": db.get_setting("claude_model_name", ""),
         "gemini_model_name": db.get_setting("gemini_model_name", ""),
+        "claude_effort": db.get_setting("claude_effort", ""),
+        "gemini_effort": db.get_setting("gemini_effort", ""),
         "ai_rules": db.get_setting("ai_rules", "") or ai_runner.DEFAULT_AI_RULES,
         "default_ai_rules": ai_runner.DEFAULT_AI_RULES,
         "claude_install_command": claude_auth.INSTALL_COMMAND,
@@ -300,6 +317,12 @@ async def api_ai_config(body: AiConfigBody):
         db.set_setting("claude_model_name", body.claude_model_name.strip())
     if body.gemini_model_name is not None:
         db.set_setting("gemini_model_name", body.gemini_model_name.strip())
+    for key in ("claude_effort", "gemini_effort"):
+        value = getattr(body, key)
+        if value is not None:
+            if value and value not in ai_runner.EFFORT_LEVELS:
+                raise HTTPException(status_code=400, detail=f"Unknown effort level: {value}")
+            db.set_setting(key, value)
     if body.ai_rules is not None:
         rules = body.ai_rules.strip()
         # Saving the built-in rules (or nothing) stores "", i.e. "use the default".
@@ -543,35 +566,141 @@ async def api_issue_detail(issue_row_id: int, comments: bool = True):
                 ),
             )
             issue["body_html"] = body_html
-    return {"issue": issue, "comments": gh_comments, "ai_run": db.get_latest_ai_run(issue_row_id)}
+    repo_row = db.get_repo(issue["repo_id"]) or {}
+    runs = db.get_ai_runs(issue_row_id, limit=6)
+    return {
+        "issue": issue,
+        "comments": gh_comments,
+        "ai_run": runs[0] if runs else None,
+        "earlier_runs": [
+            {k: r.get(k) for k in ("id", "provider", "model", "effort", "status", "started_at", "finished_at", "instructions")}
+            for r in runs[1:]
+        ],
+        "repo": {
+            "default_branch": repo_row.get("default_branch"),
+            "allow_branch_commit": bool(repo_row.get("allow_branch_commit")),
+            "allow_branch_push": bool(repo_row.get("allow_branch_push")),
+        },
+    }
+
+
+def _queue_options(issue_row_id: int, body: QueueIssueBody | None) -> dict:
+    """Validated per-task options for enqueue_issue (images are saved to disk)."""
+    if body is None:
+        return {"ai_provider": None}
+    try:
+        provider = db.normalize_ai_provider(body.ai_provider) if body.ai_provider is not None else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    effort = (body.ai_effort or "").strip()
+    if effort and effort not in ai_runner.EFFORT_LEVELS:
+        raise HTTPException(status_code=400, detail=f"Unknown effort level: {effort}")
+    try:
+        saved = attachments.save_uploads(issue_row_id, body.images or [])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "ai_provider": provider,
+        "ai_model": (body.ai_model or "").strip()[:120],
+        "ai_effort": effort,
+        "user_prompt": (body.instructions or "").strip()[:8000] or None,
+        "attachments": saved,
+    }
+
+
+def _blocked_by_pr(issue_row_id: int) -> None:
+    current = db.get_issue(issue_row_id)
+    if not current:
+        raise HTTPException(status_code=404, detail="Issue not found")
+    prs = db.active_linked_prs(current.get("linked_prs"))
+    if prs:
+        db.set_issue_workflow(issue_row_id, "resume")  # marks it PR_LINKED, cancels waiting jobs
+        nums = ", ".join(f"#{p['number']}" for p in prs)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Issue already has a linked pull request ({nums}); the AI will not start it.",
+        )
+
+
+async def _reject(issue_row_id: int, body: QueueIssueBody) -> dict:
+    """Throw away the AI's latest work: delete its branch (here and, if pushed, on
+    GitHub), mark the run REJECTED, and optionally queue a new attempt."""
+    issue = db.get_issue(issue_row_id)
+    if not issue:
+        raise HTTPException(status_code=404, detail="Issue not found")
+    run = db.get_latest_ai_run(issue_row_id)
+    if not run or run["status"] in ("RUNNING", "REJECTED"):
+        raise HTTPException(status_code=409, detail="There is no finished AI result to reject.")
+    repo = db.get_repo(issue["repo_id"], include_secret=True)
+    branch = run.get("branch_name") or f"fix/issue-{issue['issue_number']}"
+    notes = []
+    async with _git_lock(repo["id"]):
+        if run.get("pushed") and body.delete_remote:
+            try:
+                await asyncio.to_thread(
+                    git_ops.delete_remote_branch, repo["local_path"], branch,
+                    db.get_repo_token(repo), repo["github_owner"], repo["github_repo"],
+                )
+                notes.append(f"deleted {branch} on GitHub")
+            except Exception as exc:
+                notes.append(str(exc))
+        await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
+    db.reject_ai_run(run["id"], issue_row_id)
+    if body.retry:
+        _blocked_by_pr(issue_row_id)
+        opts = _queue_options(issue_row_id, body)
+        db.set_issue_workflow(issue_row_id, "queue", job_type="RETRY_WITH_FEEDBACK", priority=1, **opts)
+    return {"notes": notes}
+
+
+async def _push(issue_row_id: int) -> dict:
+    issue = db.get_issue(issue_row_id)
+    run = db.get_latest_ai_run(issue_row_id) if issue else None
+    if not run or not run.get("committed") or not run.get("branch_name"):
+        raise HTTPException(status_code=409, detail="This AI result was not committed, so there is no branch to push. Download the patch instead.")
+    repo = db.get_repo(issue["repo_id"], include_secret=True)
+    token = db.get_repo_token(repo)
+    if not token:
+        raise HTTPException(status_code=400, detail="No GitHub token for this repo.")
+    async with _git_lock(repo["id"]):
+        try:
+            await asyncio.to_thread(
+                git_ops.push_branch, repo["local_path"], run["branch_name"], token,
+                repo["github_owner"], repo["github_repo"],
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    db.set_ai_run_options(run["id"], pushed=1)
+    return {"branch": run["branch_name"]}
 
 
 @app.post("/api/issues/{issue_row_id}/{action}")
 async def api_issue_action(issue_row_id: int, action: str, body: QueueIssueBody | None = None):
-    if action not in ("queue", "pause", "cancel", "resume"):
+    """queue | pause | cancel (remove from queue) | resume | stop (end a running AI)
+    | reject (throw away the AI's result, optionally retry) | push (push its branch)."""
+    if action not in ("queue", "pause", "cancel", "resume", "stop", "reject", "push"):
         raise HTTPException(status_code=400, detail="Unsupported action")
-    ai_provider = None
-    if action == "queue" and body is not None and body.ai_provider is not None:
-        try:
-            ai_provider = db.normalize_ai_provider(body.ai_provider)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-    if action in ("queue", "resume"):
-        current = db.get_issue(issue_row_id)
-        if not current:
-            raise HTTPException(status_code=404, detail="Issue not found")
-        prs = db.active_linked_prs(current.get("linked_prs"))
-        if prs:
-            db.set_issue_workflow(issue_row_id, "resume")  # marks it PR_LINKED, cancels waiting jobs
-            nums = ", ".join(f"#{p['number']}" for p in prs)
-            raise HTTPException(
-                status_code=409,
-                detail=f"Issue already has a linked pull request ({nums}); the AI will not start it.",
-            )
-    updated = db.set_issue_workflow(issue_row_id, action, ai_provider=ai_provider)
+    extra = {}
+    if action == "stop":
+        if not (_worker and _worker.stop_issue(issue_row_id)):
+            raise HTTPException(status_code=409, detail="The AI is not working on this issue right now.")
+        await asyncio.sleep(0.5)  # let the worker record the stop
+        updated = db.get_issue(issue_row_id)
+    elif action == "reject":
+        extra = await _reject(issue_row_id, body or QueueIssueBody())
+        updated = db.get_issue(issue_row_id)
+    elif action == "push":
+        extra = await _push(issue_row_id)
+        updated = db.get_issue(issue_row_id)
+    else:
+        if action in ("queue", "resume"):
+            _blocked_by_pr(issue_row_id)
+        opts = _queue_options(issue_row_id, body) if action == "queue" else {}
+        ai_provider = opts.pop("ai_provider", None)
+        updated = db.set_issue_workflow(issue_row_id, action, ai_provider=ai_provider, **opts)
     if not updated:
         raise HTTPException(status_code=404, detail="Issue not found")
-    return {"issue": updated, "queue": db.list_queue()}
+    return {"issue": updated, "queue": db.list_queue(), **extra}
 
 
 @app.get("/api/queue")

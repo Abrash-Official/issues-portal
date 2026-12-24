@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import json
 import traceback
 from datetime import datetime, timezone
 from typing import Callable
@@ -8,6 +9,7 @@ import db
 import github_service as gh
 import git_ops
 import ai_runner
+import attachments
 
 
 class IssueWorker:
@@ -22,6 +24,18 @@ class IssueWorker:
         self._git_lock = git_lock
         self._task: asyncio.Task | None = None
         self._running = False
+        # The job being worked on, so "Stop" in the dashboard can end it.
+        self._job_task: asyncio.Task | None = None
+        self._job_issue_id: int | None = None
+        self._stop_requested = False
+
+    def stop_issue(self, issue_row_id: int) -> bool:
+        """Stop the AI if it is working on this issue right now."""
+        if self._job_task and not self._job_task.done() and self._job_issue_id == issue_row_id:
+            self._stop_requested = True
+            self._job_task.cancel()
+            return True
+        return False
 
     def _repo_git_lock(self, repo_id: int):
         return self._git_lock(repo_id) if self._git_lock else contextlib.nullcontext()
@@ -91,13 +105,82 @@ class IssueWorker:
             return
 
         async with self._repo_git_lock(repo["id"]):
-            await self._run_job(job, issue, repo)
+            self._stop_requested = False
+            self._job_issue_id = issue["id"]
+            self._job_task = asyncio.create_task(self._run_job(job, issue, repo))
+            try:
+                await asyncio.shield(self._job_task)
+            except asyncio.CancelledError:
+                if not self._job_task.done():
+                    # The server is shutting down: stop the job too (it is re-queued on restart).
+                    self._job_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await self._job_task
+                    raise
+                if not self._stop_requested:
+                    raise
+            finally:
+                self._job_task = None
+                self._job_issue_id = None
+
+    async def _gather_context(self, job: dict, issue: dict, repo: dict, token: str, log) -> tuple[list, dict, list[str]]:
+        """Comments, images, earlier attempts and related history for the prompt."""
+        comments: list[dict] = []
+        issue_images: list[str] = []
+        if token:
+            try:
+                comments = await gh.fetch_issue_comments(
+                    repo["github_owner"], repo["github_repo"], issue["issue_number"], token
+                )
+            except Exception:
+                comments = []
+            try:
+                body_html = await gh.fetch_issue_body_html(
+                    repo["github_owner"], repo["github_repo"], issue["issue_number"], token
+                )
+                issue_images = await attachments.download_issue_images(issue["id"], body_html)
+            except Exception:
+                issue_images = []
+        note_images = [p for p in json.loads(job.get("attachments_json") or "[]") if p]
+        previous = [r for r in db.get_ai_runs(issue["id"], limit=4) if r["status"] != "RUNNING"][:3]
+        history = db.search_history(repo["id"], issue["issue_number"], issue.get("title") or "")
+        context = {
+            "instructions": (job.get("user_prompt") or "").strip(),
+            "note_images": note_images,
+            "issue_images": issue_images,
+            "previous_runs": previous,
+            "history": history,
+            "linked_prs": issue.get("linked_prs") or [],
+        }
+        bits = []
+        if issue_images:
+            bits.append(f"{len(issue_images)} image(s) from the issue")
+        if note_images:
+            bits.append(f"{len(note_images)} image(s) you attached")
+        if context["instructions"]:
+            bits.append("your instructions")
+        if previous:
+            bits.append(f"{len(previous)} earlier attempt(s)")
+        if history:
+            mentions = sum(1 for h in history if h.get("mentions_issue"))
+            bits.append(f"{len(history)} related commit(s)" + (f", {mentions} mentioning #{issue['issue_number']}" if mentions else ""))
+        if comments:
+            bits.append(f"{len(comments)} comment(s)")
+        await log("Context for the AI: " + (", ".join(bits) if bits else "issue text only"))
+        folders = sorted({str(attachments.issue_dir(issue["id"]))} if (issue_images or note_images) else set())
+        return comments, context, folders
 
     async def _run_job(self, job: dict, issue: dict, repo: dict) -> None:
         provider = self._resolve_provider(job, repo)
-        model_name = db.get_setting(f"{provider}_model_name", "")
+        model_name = (job.get("ai_model") or "").strip() or db.get_setting(f"{provider}_model_name", "")
+        effort = (job.get("ai_effort") or "").strip() or db.get_setting(f"{provider}_effort", "")
         ai_rules = db.get_setting("ai_rules", ai_runner.DEFAULT_AI_RULES)
         run_id = db.create_ai_run(issue["id"], repo["id"], provider)
+        db.set_ai_run_options(
+            run_id, model=model_name, effort=effort,
+            instructions=(job.get("user_prompt") or "").strip(),
+            attachments_json=job.get("attachments_json") or "[]",
+        )
         db.mark_queue_active(job["id"], issue["id"])
 
         async def _log(line: str) -> None:
@@ -106,8 +189,10 @@ class IssueWorker:
         async def _activity(text: str) -> None:
             db.set_ai_run_activity(run_id, text)
 
+        branch = ""
         try:
-            await _log(f"[{datetime.now(timezone.utc).isoformat()}] Starting issue #{issue['issue_number']} with {provider}")
+            options = " · ".join(x for x in (model_name and f"model {model_name}", effort and f"effort {effort}") if x)
+            await _log(f"[{datetime.now(timezone.utc).isoformat()}] Starting issue #{issue['issue_number']} with {provider}" + (f" ({options})" if options else ""))
 
             token = db.get_repo_token(repo)
             await _activity("Preparing a clean branch")
@@ -122,16 +207,9 @@ class IssueWorker:
             )
             await _log(f"Checked out clean branch: {branch}")
 
-            comments = []
-            if token:
-                try:
-                    comments = await gh.fetch_issue_comments(
-                        repo["github_owner"], repo["github_repo"], issue["issue_number"], token
-                    )
-                except Exception:
-                    comments = []
-
-            prompt = ai_runner.build_prompt(issue, comments, ai_rules)
+            await _activity("Collecting the issue, images and history")
+            comments, context, folders = await self._gather_context(job, issue, repo, token, _log)
+            prompt = ai_runner.build_prompt(issue, comments, ai_rules, context)
             result = await ai_runner.run_ai_task(
                 provider=provider,
                 repo_path=repo["local_path"],
@@ -139,6 +217,8 @@ class IssueWorker:
                 on_log=_log,
                 on_activity=_activity,
                 model_name=model_name,
+                effort=effort,
+                add_dirs=folders,
             )
 
             if result["exit_code"] not in (0, None):
@@ -160,17 +240,29 @@ class IssueWorker:
                 github_repo=repo["github_repo"],
             )
             if git_result.get("committed"):
-                await _log(f"Committed on {git_result['branch']}" + (" and pushed" if git_result.get("pushed") else " (not pushed)"))
+                await _log(f"Committed on {git_result['branch']}" + (" and pushed to GitHub" if git_result.get("pushed") else " (only on the server, not pushed)"))
+            elif git_result.get("has_changes"):
+                await _log("Not committed (Allow local add & commit is off): the changes are kept only as the diff below")
+            db.set_ai_run_options(run_id, committed=int(bool(git_result.get("committed"))), pushed=int(bool(git_result.get("pushed"))))
 
             final_status = "NEEDS_INPUT" if (result["needs_input"] or not git_result["has_changes"]) else "READY_FOR_REVIEW"
             db.finish_ai_run(
                 run_id=run_id,
                 status=final_status,
-                branch_name=branch,
+                branch_name=branch if git_result.get("committed") else "",
                 diff_text=git_result["diff"],
-                summary_text=result["output"][-4000:],
+                summary_text=result["output"][-6000:],
             )
             db.finish_queue_job(job["id"], issue["id"], final_status)
+        except asyncio.CancelledError:
+            if not self._stop_requested:
+                raise  # server shutdown: recover_interrupted_jobs re-queues it on restart
+            await _log("■ Stopped by you. Changes from this run were thrown away.")
+            if branch:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
+            db.finish_ai_run(run_id=run_id, status="CANCELLED", branch_name="", diff_text="", summary_text="Stopped by you before it finished.")
+            db.finish_queue_job(job["id"], issue["id"], "CANCELLED")
         except Exception as exc:
             await _log(f"ERROR: {exc}")
             db.finish_ai_run(run_id=run_id, status="FAILED", branch_name="", diff_text="", summary_text=str(exc))

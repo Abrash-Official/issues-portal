@@ -15,6 +15,10 @@ def _auth_args(token: str) -> list[str]:
     return ["-c", f"http.extraheader=AUTHORIZATION: basic {b64}"]
 
 
+def github_remote_url(owner: str, repo: str) -> str:
+    return f"https://github.com/{owner}/{repo}.git"
+
+
 def _redact(text: str, token: str) -> str:
     if not token:
         return text
@@ -136,7 +140,7 @@ def commit_and_optionally_push(
 
     pushed = False
     if allow_push and token and github_owner and github_repo:
-        remote_url = f"https://github.com/{github_owner}/{github_repo}.git"
+        remote_url = github_remote_url(github_owner, github_repo)
         code, _, err = _run_git(repo_path, [*_auth_args(token), "push", remote_url, f"HEAD:refs/heads/{current}"])
         if code != 0:
             raise RuntimeError(f"git push failed: {_redact(err, token)}")
@@ -152,3 +156,27 @@ def discard_branch(repo_path: str, default_branch: str, branch_name: str) -> Non
     _run_git(repo_path, ["clean", "-fd"])
     _run_git(repo_path, ["checkout", default_branch])
     _run_git(repo_path, ["branch", "-D", branch_name])
+
+def push_branch(repo_path: str, branch_name: str, token: str, github_owner: str, github_repo: str) -> None:
+    """Push a local issue branch (committed earlier by the worker) to GitHub."""
+    if branch_name in PROTECTED_BRANCHES or not branch_name.startswith("fix/issue-"):
+        raise RuntimeError(f"Refusing to push branch {branch_name}")
+    code, _, err = _run_git(repo_path, ["rev-parse", "--verify", f"refs/heads/{branch_name}"])
+    if code != 0:
+        raise RuntimeError(f"Branch {branch_name} no longer exists on the server")
+    remote_url = github_remote_url(github_owner, github_repo)
+    code, _, err = _run_git(
+        repo_path, [*_auth_args(token), "push", remote_url, f"refs/heads/{branch_name}:refs/heads/{branch_name}"]
+    )
+    if code != 0:
+        raise RuntimeError(f"git push failed: {_redact(err, token)}")
+
+
+def delete_remote_branch(repo_path: str, branch_name: str, token: str, github_owner: str, github_repo: str) -> None:
+    """Delete the bot's fix/issue-<n> branch on GitHub (used when you reject its work)."""
+    if branch_name in PROTECTED_BRANCHES or not branch_name.startswith("fix/issue-"):
+        raise RuntimeError(f"Refusing to delete branch {branch_name}")
+    remote_url = github_remote_url(github_owner, github_repo)
+    code, _, err = _run_git(repo_path, [*_auth_args(token), "push", remote_url, "--delete", branch_name])
+    if code != 0 and "remote ref does not exist" not in err:
+        raise RuntimeError(f"Could not delete the branch on GitHub: {_redact(err, token)}")

@@ -39,6 +39,8 @@ def check_cli_status() -> dict:
             "binary": claude_bin or "",
             "version": _cli_version(claude_bin) if claude_bin else "",
             "label": "Claude Pro (Claude CLI)",
+            "models": CLAUDE_MODELS,
+            "efforts": EFFORT_LEVELS,
             "auth": claude_auth_status() if claude_bin else {"logged_in": False},
         },
         "gemini": {
@@ -46,31 +48,146 @@ def check_cli_status() -> dict:
             "binary": agy_bin or "",
             "version": _cli_version(agy_bin) if agy_bin else "",
             "label": "Gemini (Antigravity CLI)",
+            "models": gemini_models(agy_bin) if agy_bin else [],
+            "efforts": EFFORT_LEVELS,
             "auth": gemini_auth.auth_status() if agy_bin else {"logged_in": False},
         },
     }
 
 
-def build_prompt(issue: dict, comments: list[dict], ai_rules: str) -> str:
+# Model pickers. Claude has no command that lists models, so these are the aliases
+# and names from the Claude Code docs; any other model name can still be typed in.
+CLAUDE_MODELS = [
+    {"id": "opus", "label": "Opus (latest)"},
+    {"id": "sonnet", "label": "Sonnet (latest)"},
+    {"id": "haiku", "label": "Haiku (latest)"},
+    {"id": "fable", "label": "Fable"},
+    {"id": "opusplan", "label": "Opus plans, Sonnet edits"},
+    {"id": "claude-opus-5-5", "label": "claude-opus-5-5"},
+    {"id": "claude-sonnet-5-5", "label": "claude-sonnet-5-5"},
+    {"id": "claude-haiku-5-5", "label": "claude-haiku-5-5"},
+]
+# `--effort` for both CLIs; which levels work depends on the model.
+EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
+
+_gemini_models_cache: tuple[float, list[dict]] = (0.0, [])
+
+
+def gemini_models(binary: str) -> list[dict]:
+    """`agy models` lists the model slugs `--model` accepts (cached for 10 minutes)."""
+    global _gemini_models_cache
+    import time
+    if time.monotonic() - _gemini_models_cache[0] < 600 and _gemini_models_cache[1]:
+        return _gemini_models_cache[1]
+    models: list[dict] = []
+    try:
+        proc = subprocess.run([binary, "models"], capture_output=True, text=True, timeout=20,
+                              stdin=subprocess.DEVNULL)
+        for line in (proc.stdout or "").splitlines():
+            line = line.strip().lstrip("*-• ").strip()
+            if not line or line.lower().startswith(("available", "model", "slug", "name", "---")):
+                continue
+            slug = line.split()[0].strip("`,:")
+            if slug and len(slug) < 80 and (any(ch.isdigit() for ch in slug) or "gemini" in slug.lower()):
+                label = line if len(line) < 90 else slug
+                if not any(m["id"] == slug for m in models):
+                    models.append({"id": slug, "label": label})
+    except Exception:
+        models = []
+    _gemini_models_cache = (time.monotonic(), models)
+    return models
+
+
+def _clip(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit] + "\n…(cut)"
+
+
+def build_prompt(issue: dict, comments: list[dict], ai_rules: str, context: dict | None = None) -> str:
+    """context (all optional): instructions, note_images, issue_images, previous_runs,
+    history, linked_prs."""
+    context = context or {}
     rules_text = (ai_rules or DEFAULT_AI_RULES).strip()
     comment_blocks = []
     for c in comments[-10:]:
         comment_blocks.append(f"- {c.get('author', 'user')}: {c.get('body', '').strip()}")
     comments_section = "\n".join(comment_blocks) if comment_blocks else "None"
 
-    return (
-        f"You are fixing GitHub Issue #{issue.get('issue_number')}: {issue.get('title')}\n\n"
-        f"Issue Description:\n{issue.get('body_text') or 'No description provided.'}\n\n"
-        f"Recent Comments:\n{comments_section}\n\n"
-        f"Strict Rules:\n{rules_text}\n"
-    )
+    parts = [
+        f"You are fixing GitHub Issue #{issue.get('issue_number')}: {issue.get('title')}\n",
+        f"Issue Description:\n{issue.get('body_text') or 'No description provided.'}\n",
+    ]
+    if context.get("issue_images"):
+        parts.append(
+            "Images from the issue description (open each with the Read tool and look at it):\n"
+            + "\n".join(f"- {p}" for p in context["issue_images"]) + "\n"
+        )
+    parts.append(f"Recent Comments:\n{comments_section}\n")
+
+    history = context.get("history") or []
+    mentions = [h for h in history if h.get("mentions_issue")]
+    if mentions:
+        parts.append(
+            "IMPORTANT: these commits already on the default branch mention this issue. Check whether the "
+            "issue is already fixed. If it is, change nothing and answer STATUS: NEEDS_INPUT saying it "
+            "is already fixed and by which commit.\n"
+            + "\n".join(f"- {h['ref_id'][:10]} {h['title']} (files: {_clip(h.get('files_changed') or '', 200)})" for h in mentions) + "\n"
+        )
+    related = [h for h in history if not h.get("mentions_issue")]
+    if related:
+        parts.append(
+            "Possibly related earlier commits (for context; useful to see how similar things were done):\n"
+            + "\n".join(f"- {h['ref_id'][:10]} {h['title']} (files: {_clip(h.get('files_changed') or '', 160)})" for h in related) + "\n"
+        )
+    closed_prs = [p for p in (context.get("linked_prs") or []) if p.get("state") == "CLOSED"]
+    if closed_prs:
+        parts.append(
+            "Earlier pull requests for this issue were closed without merging:\n"
+            + "\n".join(f"- #{p['number']} {p.get('title', '')} ({p.get('url', '')})" for p in closed_prs) + "\n"
+        )
+
+    previous = context.get("previous_runs") or []
+    if previous:
+        blocks = []
+        for i, run in enumerate(reversed(previous), 1):
+            files = [ln[len("diff --git a/"):].split(" b/")[0] for ln in (run.get("diff_text") or "").splitlines() if ln.startswith("diff --git a/")]
+            verdict = {"REJECTED": "REJECTED by the reviewer", "NEEDS_INPUT": "asked a question",
+                       "FAILED": "failed", "CANCELLED": "stopped by the reviewer"}.get(run.get("status"), run.get("status", "").lower())
+            blocks.append(
+                f"Attempt {i} ({verdict}). Its summary:\n{_clip(run.get('summary_text') or '', 1500)}\n"
+                + (f"Files it changed: {', '.join(files)}\n" if files else "")
+                + (f"Reviewer's instructions for that attempt: {_clip(run.get('instructions') or '', 800)}\n" if run.get("instructions") else "")
+            )
+        parts.append(
+            "Earlier AI attempts on this issue (their changes were thrown away; start from the current code):\n\n"
+            + "\n".join(blocks)
+        )
+
+    if context.get("instructions") or context.get("note_images"):
+        parts.append(
+            "Instructions from the reviewer for THIS attempt (these take priority):\n"
+            + (context.get("instructions") or "(no text)") + "\n"
+            + ("Images the reviewer attached (open each with the Read tool):\n"
+               + "\n".join(f"- {p}" for p in context["note_images"]) + "\n" if context.get("note_images") else "")
+        )
+
+    parts.append(f"Strict Rules:\n{rules_text}\n")
+    return "\n".join(parts)
 
 
 # The Claude CLI accepts these aliases in lowercase ("Opus" -> "opus").
 CLAUDE_MODEL_ALIASES = {"opus", "sonnet", "haiku", "default", "opusplan"}
 
 
-def _build_command(provider: str, prompt: str, model_name: str = "", gemini_mode: bool = True) -> list[str]:
+def _build_command(
+    provider: str,
+    prompt: str,
+    model_name: str = "",
+    gemini_mode: bool = True,
+    effort: str = "",
+    add_dirs: list[str] | None = None,
+) -> list[str]:
+    effort = effort if effort in EFFORT_LEVELS else ""
     if provider == "gemini":
         # Antigravity CLI headless mode: `agy -p "<prompt>"`. Without an edit mode the
         # CLI "soft-denies" file edits in headless runs, so ask it to accept edits.
@@ -79,6 +196,8 @@ def _build_command(provider: str, prompt: str, model_name: str = "", gemini_mode
             cmd.extend(["--mode", "accept-edits"])
         if model_name:
             cmd.extend(["--model", model_name])
+        if effort:
+            cmd.extend(["--effort", effort])
         return cmd
 
     if model_name.strip().lower() in CLAUDE_MODEL_ALIASES:
@@ -96,6 +215,11 @@ def _build_command(provider: str, prompt: str, model_name: str = "", gemini_mode
     ]
     if model_name:
         cmd.extend(["--model", model_name])
+    if effort:
+        cmd.extend(["--effort", effort])
+    for folder in add_dirs or []:
+        # Lets Claude open the attached images, which live outside the git clone.
+        cmd.extend(["--add-dir", folder])
     return cmd
 
 
@@ -254,6 +378,8 @@ async def run_ai_task(
     model_name: str = "",
     timeout_seconds: int = 900,
     on_activity: Callable[[str], Awaitable[None]] | None = None,
+    effort: str = "",
+    add_dirs: list[str] | None = None,
 ) -> dict:
     provider = provider if provider in ("claude", "gemini") else "claude"
     binary = "agy" if provider == "gemini" else "claude"
@@ -278,7 +404,7 @@ async def run_ai_task(
             if stream.activity != before:
                 await activity(stream.activity)
 
-        exit_code = await _run_cli(_build_command("claude", prompt, model_name), repo_path, on_line, timeout_seconds)
+        exit_code = await _run_cli(_build_command("claude", prompt, model_name, effort=effort, add_dirs=add_dirs), repo_path, on_line, timeout_seconds)
         output = stream.final_text()
         if stream.is_error and exit_code == 0:
             exit_code = 1
@@ -292,11 +418,12 @@ async def run_ai_task(
                 await activity(_short(line, 140))
 
         await activity("Gemini is working")
-        exit_code = await _run_cli(_build_command("gemini", prompt, model_name), repo_path, on_line, timeout_seconds)
+        exit_code = await _run_cli(_build_command("gemini", prompt, model_name, effort=effort), repo_path, on_line, timeout_seconds)
         joined = "\n".join(lines)
-        if exit_code != 0 and "mode" in joined.lower() and ("unknown" in joined.lower() or "flag" in joined.lower()):
-            # This agy build doesn't know --mode: run again without it.
-            await log("(retrying without --mode accept-edits)")
+        low = joined.lower()
+        if exit_code != 0 and ("unknown" in low or "flag" in low) and ("mode" in low or "effort" in low):
+            # This agy build doesn't know --mode / --effort: run again without them.
+            await log("(retrying without --mode / --effort)")
             lines.clear()
             exit_code = await _run_cli(
                 _build_command("gemini", prompt, model_name, gemini_mode=False), repo_path, on_line, timeout_seconds

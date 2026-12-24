@@ -8,6 +8,7 @@ backend/bot.db
 backend/bot.db-wal
 backend/bot.db-shm
 backend/repos/
+backend/attachments/
 backend/cache/
 frontend/.netlify/
 node_modules/

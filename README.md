@@ -156,6 +156,35 @@ GitHub ──(every 2 s: 1 conditional request per repo)──▶ backend ──
 
 While a run is working, the worker holds a per-repo git lock, so the 2-minute `git fetch` skips that repo instead of interfering. Issue syncing stays live. If the server restarts mid-run (for example after an auto-deploy), the job goes back to the front of the queue and its run is marked `INTERRUPTED`.
 
+### Reviewing the AI's work
+
+The issue panel only shows the actions that fit the issue's state:
+
+| State | What you see |
+|---|---|
+| Not handled / rejected / removed | **Fix with AI…**: pick the AI, model and effort, add instructions and screenshots (paste or upload, up to 6), then **Queue AI** |
+| Waiting in the queue | **Pause** (keeps its place, skipped for now) and **Remove from queue** (nothing on GitHub changes) |
+| Paused | **Resume** and **Remove from queue** |
+| AI running | Live progress and **Stop AI** (ends the run, its unfinished changes are thrown away) |
+| Ready for review | **Reject & try again** (same form: new instructions/images) and **Reject** (just throw the changes away) |
+| Needs input / failed | **Reply & run again** / **Try again**, and **Dismiss** |
+
+Rejecting deletes the bot's `fix/issue-<n>` branch on the server (and on GitHub, if it was pushed), marks the run `REJECTED` and the issue `REJECTED`, which is never picked up automatically again. With *try again*, a new job goes to the front of the queue.
+
+**Getting the changes onto your computer.** The run shows where its work is:
+- *Pushed*: the `git fetch` / `git switch` commands and a **Create pull request** link.
+- *Committed but not pushed* (the repo has *Allow git push* off): the work exists only in the server's clone, which is why `git pull` doesn't show it. **Push branch to GitHub** pushes it on request; **Download .patch** + `git apply` works too.
+- *Not committed* (*Allow local add & commit* off): **Download .patch**.
+
+**What the AI is given.** Besides the issue text and the last 10 comments, the prompt now includes:
+- the images in the issue description (downloaded through GitHub's signed links) and the images you attached, stored in `backend/attachments/issue-<id>/` (outside the clone; Claude gets `--add-dir` for that folder);
+- your instructions for this attempt;
+- up to 3 earlier attempts on the issue: their summary, the files they changed, whether you rejected them, and what you asked for then;
+- commits already on the default branch that mention `#<n>` (it is told to check whether the issue is already fixed and, if so, change nothing and say so), plus commits whose message looks related, from the indexed git history;
+- linked pull requests that were closed without merging. (Open or merged linked PRs still stop the AI from starting at all.)
+
+**Model and effort.** **AI Models** has a model picker (or type any name) and an effort level (`low` … `max`) per CLI; each task can override both. Claude gets `--model` / `--effort`; Claude's list is the aliases from the Claude Code docs (`opus`, `sonnet`, `haiku`, `fable`, `opusplan`, full IDs). Gemini gets `--model` / `--effort`, and its list comes from `agy models`.
+
 ### Connecting the AI CLIs
 
 #### Claude
@@ -297,7 +326,7 @@ All routes are prefixed with `/api` and require `x-api-key` when `API_SECRET` is
 | `DELETE` | `/repos/{id}?delete_files=true`        | Remove a repo (optionally delete the clone)              |
 | `GET`    | `/repos/{id}/issues?include_closed=`   | Issues for a repo                                        |
 | `GET`    | `/issues/{id}?comments=`               | Issue detail, GitHub comments (unless `comments=false`) and the latest `ai_run` |
-| `POST`   | `/issues/{id}/{action}`                | `action` is one of `queue`, `pause`, `cancel`, `resume`; `queue` accepts `{ ai_provider }` |
+| `POST`   | `/issues/{id}/{action}`                | `queue` (`{ ai_provider?, ai_model?, ai_effort?, instructions?, images? }`), `pause`, `cancel` (remove from queue), `resume`, `stop` (end a running AI), `reject` (`{ retry?, delete_remote?, …queue fields }`), `push` (push the committed branch) |
 | `GET`    | `/queue`                               | `{ paused, active, waiting[] }`                          |
 | `POST`   | `/queue/toggle-pause`                  | Pause or resume the whole queue                          |
 | `POST`   | `/queue/reorder`                       | `{ ordered_ids: [] }`                                    |
@@ -313,7 +342,7 @@ SQLite (`backend/bot.db`, WAL mode):
 - `issues`: mirrored GitHub issues plus workflow fields (branch, AI summary, PR URL, changed files…).
 - `job_queue`: AI jobs with status `WAITING`, `ACTIVE`, `PAUSED` or `CANCELLED`, plus priority and position.
 - `issue_messages`: conversation log between the agent and a human.
-- `ai_runs`: one row per AI attempt: provider, status, branch, streamed logs (newest 200 KB), the current step (`activity`), diff and summary.
+- `ai_runs`: one row per AI attempt: provider, model, effort, your instructions and attachments, status (`RUNNING`, `READY_FOR_REVIEW`, `NEEDS_INPUT`, `FAILED`, `REJECTED`, `CANCELLED`, `INTERRUPTED`), branch, `committed` / `pushed`, streamed logs (newest 200 KB), the current step (`activity`), diff and summary.
 - `repos.ai_provider` / `job_queue.ai_provider`: per-repo and per-task model override (`''` means inherit).
 - `history_fts`: an FTS5 index of commit subjects, bodies and changed files.
 
