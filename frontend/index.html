@@ -231,13 +231,9 @@
         </div>
 
         <div class="grid grid-cols-2 gap-2 sm:flex sm:items-center">
-          <button onclick="openRepoSettings(activeRepo.id)" class="btn-outline col-span-2 sm:col-span-1">
+          <button onclick="openRepoSettings(activeRepo.id)" class="btn-outline">
             <i data-lucide="shield-check" class="h-4 w-4"></i>
             <span>Restrictions</span>
-          </button>
-          <button onclick="openTaskModal()" class="btn-outline" title="Give the AI a job that isn't a GitHub issue">
-            <i data-lucide="wand-sparkles" class="h-4 w-4"></i>
-            <span>New AI task</span>
           </button>
           <button id="syncRepoBtn" onclick="syncActiveRepo()" class="btn-primary">
             <i data-lucide="refresh-cw" class="h-4 w-4"></i>
@@ -539,6 +535,12 @@
             <option value="claude">Claude</option>
             <option value="gemini">Gemini</option>
           </select>
+        </div>
+
+        <div>
+          <label class="field-label" for="fAllowedPaths">Allowed scope / paths</label>
+          <input id="fAllowedPaths" type="text" placeholder="e.g. web/  (blank = whole repository)" class="input" />
+          <p class="mt-1 text-xs muted">Optional: restrict AI edits to specific folders (comma-separated, e.g. web/). Fixes needed outside these paths will be reported as OUT_OF_SCOPE.</p>
         </div>
 
         <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm dark:border-slate-700 dark:bg-slate-900/60">
@@ -1644,7 +1646,7 @@
     let aiForm = newAiForm(null);
 
     function newAiForm(issueId) {
-      return { issueId, mode: '', provider: '', model: '', effort: '', text: '', images: [], busy: false };
+      return { issueId, mode: '', provider: '', model: '', effort: '', text: '', images: [], busy: false, fresh: false };
     }
 
     function effortOptions(selected, defaultLabel) {
@@ -1706,6 +1708,11 @@
             <textarea id="aiFormText" rows="4" class="input" placeholder="${esc(copy.placeholder)}"
               oninput="aiForm.text = this.value" onpaste="onImagePaste(event, aiForm, renderIssueActions)">${esc(aiForm.text)}</textarea></label>
           ${imagePickerHtml(aiForm, 'aiForm', 'renderIssueActions')}
+          ${['retry', 'override', 'runanyway'].includes(aiForm.mode) ? `
+            <label class="flex cursor-pointer items-start gap-2 text-sm" title="Claude only. By default the AI continues its earlier conversation about this issue and remembers what was said.">
+              <input type="checkbox" class="mt-0.5 h-4 w-4 rounded border-slate-300" ${aiForm.fresh ? 'checked' : ''} onchange="aiForm.fresh = this.checked">
+              <span>Start fresh chat (forget earlier AI conversation)</span>
+            </label>` : ''}
           <div class="flex flex-wrap items-center justify-end gap-2">
             <button onclick="aiForm.mode = ''; renderIssueActions()" class="btn-outline">Back</button>
             <button onclick="submitAiForm()" ${aiForm.busy ? 'disabled' : ''} class="${aiForm.mode === 'retry' ? 'btn bg-rose-600 text-white hover:bg-rose-500' : 'btn-primary'}">
@@ -1987,6 +1994,7 @@
       aiForm.busy = true; renderIssueActions();
       const action = { queue: 'queue', followup: 'followup', retry: 'reject', override: 'override', runanyway: 'override' }[aiForm.mode];
       if (aiForm.mode === 'runanyway') body.bypass_guardrail = true;
+      if (['retry', 'override', 'runanyway'].includes(aiForm.mode) && aiForm.fresh) body.fresh_session = true;
       if (action === 'followup' && !aiForm.text.trim() && !aiForm.images.length) {
         aiForm.busy = false; renderIssueActions();
         return toast('Write what the AI should change');
@@ -2256,6 +2264,7 @@
       document.getElementById('fTokenOverride').value = '';
       document.getElementById('fSkipLabels').value = 'no-claude,already fixed,needs-human';
       document.getElementById('fAiProvider').value = '';
+      document.getElementById('fAllowedPaths').value = '';
       document.getElementById('fAllowCommit').checked = true;
       document.getElementById('fAllowPush').checked = false;
       document.getElementById('fAllowPr').checked = false;
@@ -2279,6 +2288,7 @@
       document.getElementById('fTokenOverride').value = '';
       document.getElementById('fSkipLabels').value = r.skip_labels;
       document.getElementById('fAiProvider').value = r.ai_provider || '';
+      document.getElementById('fAllowedPaths').value = r.allowed_paths || '';
       document.getElementById('fAllowCommit').checked = Boolean(r.allow_branch_commit);
       document.getElementById('fAllowPush').checked = Boolean(r.allow_branch_push);
       document.getElementById('fAllowPr').checked = Boolean(r.allow_auto_pr);
@@ -2298,6 +2308,7 @@
         token_override: document.getElementById('fTokenOverride').value.trim(),
         skip_labels: document.getElementById('fSkipLabels').value.trim(),
         ai_provider: document.getElementById('fAiProvider').value,
+        allowed_paths: document.getElementById('fAllowedPaths').value.trim(),
         allow_branch_commit: document.getElementById('fAllowCommit').checked,
         allow_branch_push: document.getElementById('fAllowPush').checked,
         allow_auto_pr: document.getElementById('fAllowPr').checked,

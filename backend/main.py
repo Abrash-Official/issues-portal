@@ -250,6 +250,7 @@ class AddRepoBody(BaseModel):
     debounce_seconds: int = 150
     skip_labels: str = "no-claude,already fixed,needs-human"
     ai_provider: str = ""  # "" = inherit the global default
+    allowed_paths: str = ""  # "web/, docs/" limits AI edits to these folders; "" = whole repo
 
 
 class UpdateRepoBody(BaseModel):
@@ -267,6 +268,7 @@ class UpdateRepoBody(BaseModel):
     skip_labels: str | None = None
     enabled: bool | None = None
     ai_provider: str | None = None  # "" = inherit the global default
+    allowed_paths: str | None = None  # "web/, docs/" limits AI edits to these folders; "" = whole repo
 
 
 class QueueIssueBody(BaseModel):
@@ -280,6 +282,8 @@ class QueueIssueBody(BaseModel):
     delete_remote: bool = True      # also delete the bot's branch on GitHub if it was pushed
     # Only for "override" on a NEEDS_HUMAN issue (the server sets it there anyway):
     bypass_guardrail: bool = False  # skip the pre-AI guardrail; long text is shortened instead
+    # Retry / override: forget the earlier Claude conversation and start a new one.
+    fresh_session: bool = False
 
 
 class AiConfigBody(BaseModel):
@@ -484,6 +488,7 @@ async def api_add_repo(body: AddRepoBody):
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", f"{owner}-{repo_name}").lower().strip("-")
     local_path = REPOS_DIR / slug
     gh_user = body.github_username.strip() or db.get_setting("github_username", "Abrash-Official")
+    allowed_paths = _clean_allowed_paths(body.allowed_paths)
 
     try:
         created = db.create_repo(
@@ -510,6 +515,8 @@ async def api_add_repo(body: AddRepoBody):
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Repo may already exist: {exc}")
+    if allowed_paths:
+        created = db.update_repo(created["id"], {"allowed_paths": allowed_paths})
 
     asyncio.create_task(_safe_sync(created["id"]))
     return {"repo": created}
@@ -520,6 +527,13 @@ async def _safe_sync(repo_id: int) -> None:
         await sync_single_repo(repo_id)
     except Exception:
         pass
+
+
+def _clean_allowed_paths(value: str) -> str:
+    prefixes = ai_runner.parse_allowed_paths(value)
+    if any(".." in p.split("/") for p in prefixes):
+        raise HTTPException(status_code=400, detail="Allowed paths must stay inside the repository (no '..').")
+    return ", ".join(prefixes)[:2000]
 
 
 @app.patch("/api/repos/{repo_id}")
@@ -541,6 +555,8 @@ async def api_update_repo(repo_id: int, body: UpdateRepoBody):
             payload["ai_provider"] = db.normalize_ai_provider(payload["ai_provider"])
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+    if "allowed_paths" in payload:
+        payload["allowed_paths"] = _clean_allowed_paths(payload["allowed_paths"])
     updated = db.update_repo(repo_id, payload)
     if not updated:
         raise HTTPException(status_code=404, detail="Repo not found")
@@ -641,6 +657,7 @@ def _queue_options(issue_row_id: int, body: QueueIssueBody | None) -> dict:
         "user_prompt": (body.instructions or "").strip()[:8000] or None,
         "attachments": saved,
         "bypass_guardrail": bool(body.bypass_guardrail),
+        "fresh_session": bool(body.fresh_session),
     }
 
 

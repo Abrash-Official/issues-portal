@@ -267,6 +267,32 @@ def delete_remote_branch(repo_path: str, branch_name: str, token: str, github_ow
         raise RuntimeError(f"Could not delete the branch on GitHub: {_redact(err, token)}")
 
 
+def changed_paths(repo_path: str) -> list[str]:
+    """Every path the working tree changed, added, deleted or renamed (both sides of
+    a rename), untracked files included, relative to the repo root."""
+    # Not _run_git: its .strip() would eat the leading space of " M path".
+    out = subprocess.run(
+        ["git", "status", "--porcelain", "-z", "--untracked-files=all"],
+        cwd=repo_path, capture_output=True, text=True, timeout=120, check=True,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    ).stdout
+    paths: list[str] = []
+    entries = out.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        paths.append(path)
+        if "R" in code or "C" in code:  # -z puts the rename's source in the next entry
+            if i < len(entries) and entries[i]:
+                paths.append(entries[i])
+            i += 1
+    return sorted(set(paths))
+
+
 def reset_worktree(repo_path: str) -> None:
     """Throw away uncommitted changes, keeping the current branch and its commits."""
     _run_git(repo_path, ["reset", "--hard"])

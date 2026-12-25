@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import re
 import traceback
 from datetime import datetime, timezone
 from typing import Callable
@@ -161,6 +162,8 @@ class IssueWorker:
             "history": history,
             "linked_prs": issue.get("linked_prs") or [],
             "continue_from": self._continue_from,
+            "allowed_paths": ai_runner.parse_allowed_paths(repo.get("allowed_paths")),
+            "default_branch": repo.get("default_branch") or "",
         }
         bits = []
         if issue_images:
@@ -173,6 +176,8 @@ class IssueWorker:
             bits.append("follow-up on the previous changes")
         if previous:
             bits.append(f"{len(previous)} earlier attempt(s)")
+        if context["allowed_paths"]:
+            bits.append("edits limited to " + ", ".join(context["allowed_paths"]))
         if history:
             mentions = sum(1 for h in history if h.get("mentions_issue"))
             bits.append(f"{len(history)} related commit(s)" + (f", {mentions} mentioning #{issue['issue_number']}" if mentions else ""))
@@ -263,16 +268,35 @@ class IssueWorker:
                 base = await asyncio.to_thread(git_ops.short_sha, repo["local_path"], f"origin/{repo['default_branch']}")
                 await _log(f"Fresh branch {branch} from the latest {repo['default_branch']} ({base}); nothing from earlier attempts")
 
+            # Claude keeps one conversation per issue/task (see _claude_session).
+            session_id, resume, ai_prompt, want_hash = "", False, prompt, ""
+            if provider == "claude":
+                session_id, resume, why, want_hash = self._claude_session(job, issue, repo, ai_rules)
+                if resume:
+                    context["branch"] = branch
+                    ai_prompt = ai_runner.build_resume_prompt(issue, ai_rules, context)
+                    await _log(f"Continuing the earlier Claude conversation ({session_id[:8]}); "
+                               "told it the current code state, your instructions and the current rules")
+                else:
+                    await _log(f"New Claude conversation ({session_id[:8]}): {why}")
+
+            async def _session_reset(new_id: str) -> None:
+                db.set_claude_session(issue["id"], new_id, want_hash)
+
             await _activity("The AI is reading the issue")
             result = await ai_runner.run_ai_task(
                 provider=provider,
                 repo_path=repo["local_path"],
-                prompt=prompt,
+                prompt=ai_prompt,
                 on_log=_log,
                 on_activity=_activity,
                 model_name=model_name,
                 effort=effort,
                 add_dirs=folders,
+                session_id=session_id,
+                resume=resume,
+                fresh_prompt=prompt,
+                on_session_reset=_session_reset,
             )
 
             if result["exit_code"] not in (0, None):
@@ -285,6 +309,13 @@ class IssueWorker:
                     f"The AI CLI failed (exit code {result['exit_code']}) without reporting a STATUS. "
                     "Any half-made edits were thrown away."
                 )
+            allowed = context.get("allowed_paths") or []
+            if allowed:
+                touched = await asyncio.to_thread(git_ops.changed_paths, repo["local_path"])
+                outside = [p for p in touched if not ai_runner.path_allowed(p, allowed)]
+                if outside:
+                    await self._reject_out_of_scope(job, issue, repo, run_id, branch, result, reported, allowed, outside, _log)
+                    return
             if reported in ("ALREADY_FIXED", "OUT_OF_SCOPE"):
                 # No code change by design: never commit, drop any accidental edits.
                 await _activity("No code change needed here")
@@ -364,6 +395,52 @@ class IssueWorker:
                     await asyncio.to_thread(git_ops.reset_worktree, repo["local_path"])
             self._restore_previous(job, issue, "NEEDS_INPUT")
             await self._back_to_default(repo, _log)
+
+    def _claude_session(self, job: dict, issue: dict, repo: dict, ai_rules: str) -> tuple[str, bool, str, str]:
+        """(session_id, resume, why_fresh, rules_hash). Resume the issue's conversation
+        unless there is none, you asked for a fresh chat, or the rules/scope changed."""
+        want = ai_runner.session_hash(ai_rules, repo.get("allowed_paths"))
+        current = db.get_issue(issue["id"]) or issue
+        sid = (current.get("claude_session") or "").strip()
+        if not sid:
+            why = "first Claude run on this issue"
+        elif job.get("fresh_session"):
+            why = "you asked for a fresh chat"
+        elif (current.get("claude_session_hash") or "") != want:
+            why = "the AI rules or allowed paths changed since the last conversation"
+        else:
+            return sid, True, "", want
+        sid = ai_runner.new_session_id()
+        db.set_claude_session(issue["id"], sid, want)
+        return sid, False, why, want
+
+    async def _reject_out_of_scope(self, job, issue, repo, run_id, branch, result, reported, allowed, outside, log) -> None:
+        """The AI edited files outside repo.allowed_paths: throw away all of this run's changes."""
+        cont = self._continue_from
+        listing = "\n".join(f"- {p}" for p in outside[:30]) + (f"\n- ...and {len(outside) - 30} more" if len(outside) > 30 else "")
+        scope = ", ".join(allowed)
+        await log(f"✗ The AI changed files outside the allowed paths ({scope}); all changes from this run were thrown away:\n{listing}")
+        if cont:
+            await asyncio.to_thread(git_ops.reset_worktree, repo["local_path"])
+        else:
+            await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
+        output = (result.get("output") or "").strip()
+        if reported == "OUT_OF_SCOPE":
+            # It explained why: keep its verdict, and note the edits it shouldn't have made.
+            status = "OUT_OF_SCOPE"
+            summary = (output[-5000:] + f"\n\n_Note: it also edited files outside the allowed paths ({scope}); "
+                       f"those edits were thrown away:_\n{listing}")
+        else:
+            status = "FAILED"
+            # Its STATUS line would make the dashboard show a "ready" card: quote it instead.
+            ai_said = re.sub(r"(?m)^[\s*_>#`-]*STATUS:", "Reported status:", output[-2500:])
+            summary = (f"Blocked: the AI edited files outside the allowed paths ({scope}), so all of its changes "
+                       f"were thrown away. Files outside the scope:\n{listing}\n\n"
+                       "Try again with instructions, widen Allowed paths in Restrictions, or treat the issue as out of scope."
+                       + (f"\n\nWhat the AI reported:\n{ai_said}" if output else ""))
+        db.finish_ai_run(run_id=run_id, status=status, branch_name="", diff_text="", summary_text=summary)
+        self._restore_previous(job, issue, status if status == "OUT_OF_SCOPE" else "NEEDS_INPUT")
+        await self._back_to_default(repo, log)
 
     async def _back_to_default(self, repo: dict, log) -> None:
         """After every run the clone goes back to the default branch (at what is on

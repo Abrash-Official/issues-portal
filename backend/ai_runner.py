@@ -1,9 +1,11 @@
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Callable, Awaitable
 
@@ -231,9 +233,116 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "\n…(cut)"
 
 
+def parse_allowed_paths(value) -> list[str]:
+    """repo.allowed_paths ("web/, docs") -> ["web/", "docs"]; [] = the whole repo."""
+    out: list[str] = []
+    for part in re.split(r"[,\n]", value or ""):
+        path = part.strip().replace("\\", "/")
+        while path.startswith("./"):
+            path = path[2:]
+        path = path.lstrip("/")
+        if path and path != "." and path not in out:
+            out.append(path)
+    return out
+
+
+def path_allowed(path: str, prefixes: list[str]) -> bool:
+    if not prefixes:
+        return True
+    path = path.replace("\\", "/").lstrip("/")
+    for prefix in prefixes:
+        base = prefix.rstrip("/")
+        if path == base or path.startswith(base + "/"):
+            return True
+    return False
+
+
+def scope_rule(prefixes: list[str]) -> str:
+    joined = ", ".join(prefixes)
+    return (
+        f"You are ONLY allowed to edit or create files inside: {joined}. You may read files outside "
+        "those paths to diagnose the root cause, but NEVER edit or create files outside them. If fixing "
+        f"this issue requires changes outside {joined}, leave all files untouched and end with "
+        "STATUS: OUT_OF_SCOPE, naming the responsible side and the exact files or services that need changes."
+    )
+
+
+def session_hash(ai_rules: str, allowed_paths) -> str:
+    """Short fingerprint of the rules and scope a Claude conversation was started with."""
+    rules = ensure_status_protocol((ai_rules or DEFAULT_AI_RULES).strip())
+    key = rules + "\n--scope--\n" + ",".join(parse_allowed_paths(allowed_paths))
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def new_session_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _rules_block(rules_text: str, prefixes: list[str]) -> str:
+    block = f"Strict Rules:\n{ensure_status_protocol(rules_text)}\n"
+    if prefixes:
+        block += f"\nScope rule (strict):\n{scope_rule(prefixes)}\n"
+    return block
+
+
+def build_resume_prompt(issue: dict, ai_rules: str, context: dict | None = None) -> str:
+    """The message for a resumed Claude conversation. Earlier turns hold the issue and
+    what was said, but the code on disk and the rules may have changed since: state
+    them here, and say that this message wins."""
+    context = context or {}
+    rules_text = (ai_rules or DEFAULT_AI_RULES).strip()
+    prefixes = context.get("allowed_paths") or []
+    number = issue.get("issue_number") or 0
+    what = f"the task \"{issue.get('title')}\"" if number < 0 else f"GitHub Issue #{number}"
+    branch = context.get("branch") or "the bot branch"
+    default = context.get("default_branch") or "the default branch"
+    parts = [
+        f"New turn in our conversation about {what}. Do not rely on earlier turns for the current state "
+        "of the files or for the rules: this message describes them, and it supersedes anything said "
+        "earlier in this session.\n"
+    ]
+    if context.get("continue_from"):
+        parts.append(
+            f"1) Code on disk: your previous edits were KEPT. They are in the working tree on {branch} "
+            "(committed or not). Build on them; do not start over or undo them unless asked.\n"
+        )
+    else:
+        latest = (context.get("previous_runs") or [None])[0]
+        why = {
+            "REJECTED": "the reviewer REJECTED your last attempt: its commit and files were deleted",
+            "ALREADY_FIXED": "you reported ALREADY_FIXED last time and the reviewer disagrees",
+            "OUT_OF_SCOPE": "you reported OUT_OF_SCOPE last time and the reviewer believes it can be done here",
+            "CANCELLED": "the last attempt was stopped and its changes were thrown away",
+            "FAILED": "the last attempt failed and nothing was kept",
+            "INTERRUPTED": "the last attempt was interrupted and nothing was kept",
+        }.get((latest or {}).get("status"), "nothing from earlier attempts was kept")
+        parts.append(
+            f"1) Code on disk: everything was WIPED back to a clean, up-to-date copy of {default} "
+            f"(fresh branch {branch}); {why}. None of your earlier edits exist now: re-read the files "
+            "before changing anything.\n"
+        )
+        if latest and latest.get("summary_text"):
+            parts.append(f"Latest attempt's summary (for reference):\n{_clip(latest['summary_text'], 800)}\n")
+    if context.get("instructions") or context.get("note_images"):
+        parts.append(
+            "2) The reviewer's new instructions (do this now):\n"
+            + (context.get("instructions") or "(no text)") + "\n"
+            + ("New images the reviewer attached (open each with the Read tool):\n"
+               + "\n".join(f"- {p}" for p in context["note_images"]) + "\n" if context.get("note_images") else "")
+        )
+    else:
+        parts.append("2) The reviewer gave no new instructions: try again on the original request.\n")
+    parts.append(
+        "3) The current rules below supersede any rules from earlier turns in this session. "
+        + (f"Allowed paths: {', '.join(prefixes)}.\n" if prefixes else "Allowed paths: the whole repository.\n")
+    )
+    parts.append(_rules_block(rules_text, prefixes))
+    return "\n".join(parts)
+
+
 def build_prompt(issue: dict, comments: list[dict], ai_rules: str, context: dict | None = None) -> str:
     """context (all optional): instructions, note_images, issue_images, previous_runs,
-    history, linked_prs."""
+    history, linked_prs, allowed_paths."""
     context = context or {}
     rules_text = (ai_rules or DEFAULT_AI_RULES).strip()
     comment_blocks = []
@@ -327,7 +436,7 @@ def build_prompt(issue: dict, comments: list[dict], ai_rules: str, context: dict
                + "\n".join(f"- {p}" for p in context["note_images"]) + "\n" if context.get("note_images") else "")
         )
 
-    parts.append(f"Strict Rules:\n{ensure_status_protocol(rules_text)}\n")
+    parts.append(_rules_block(rules_text, context.get("allowed_paths") or []))
     return "\n".join(parts)
 
 
@@ -363,6 +472,8 @@ def _build_command(
     gemini_mode: bool = True,
     effort: str = "",
     add_dirs: list[str] | None = None,
+    session_id: str = "",
+    resume: bool = False,
 ) -> list[str]:
     effort = effort if effort in EFFORT_LEVELS else ""
     if provider == "gemini":
@@ -400,6 +511,9 @@ def _build_command(
     for folder in add_dirs or []:
         # Lets Claude open the attached images, which live outside the git clone.
         cmd.extend(["--add-dir", folder])
+    if session_id:
+        # One conversation per issue/task: resume it, or start it under this id.
+        cmd.extend(["--resume", session_id] if resume else ["--session-id", session_id])
     return cmd
 
 
@@ -465,11 +579,15 @@ class ClaudeStream:
         self.result = ""
         self.is_error = False
         self.texts: list[str] = []
+        self.raw: list[str] = []   # non-JSON output (CLI errors such as a missing session)
+        self.turns = 0             # assistant messages seen
 
     def feed(self, line: str) -> list[str]:
         try:
             event = json.loads(line)
         except ValueError:
+            if line.strip():
+                self.raw.append(line)
             return [line] if line.strip() else []
         if not isinstance(event, dict):
             return []
@@ -482,6 +600,7 @@ class ClaudeStream:
         elif kind == "system" and event.get("subtype") == "api_retry":
             out.append("… Claude API busy, retrying")
         elif kind == "assistant":
+            self.turns += 1
             for block in (event.get("message") or {}).get("content") or []:
                 if block.get("type") == "text" and (block.get("text") or "").strip():
                     text = block["text"].strip()
@@ -516,6 +635,17 @@ class ClaudeStream:
 
     def final_text(self) -> str:
         return self.result or (self.texts[-1] if self.texts else "")
+
+
+def session_missing(text: str) -> bool:
+    """`claude --resume <id>` output when that conversation can't be loaded."""
+    low = (text or "").lower()
+    if "no conversation found" in low:
+        return True
+    return "session" in low and any(k in low for k in (
+        "not found", "could not load", "couldn't load", "failed to load", "error loading",
+        "unable to load", "does not exist", "no such session",
+    ))
 
 
 # The running AI CLI's pid, so a restarted server can stop one the old server left behind.
@@ -600,7 +730,13 @@ async def run_ai_task(
     on_activity: Callable[[str], Awaitable[None]] | None = None,
     effort: str = "",
     add_dirs: list[str] | None = None,
+    session_id: str = "",
+    resume: bool = False,
+    fresh_prompt: str = "",
+    on_session_reset: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict:
+    """session_id/resume apply to Claude only. When resuming fails because the
+    conversation is gone, a new one is started once with fresh_prompt (the full prompt)."""
     provider = provider if provider in ("claude", "gemini") else "claude"
     binary = "agy" if provider == "gemini" else "claude"
     if not resolve_binary(binary):
@@ -624,7 +760,24 @@ async def run_ai_task(
             if stream.activity != before:
                 await activity(stream.activity)
 
-        exit_code = await _run_cli(_build_command("claude", prompt, model_name, effort=effort, add_dirs=add_dirs), repo_path, on_line, timeout_seconds)
+        exit_code = await _run_cli(
+            _build_command("claude", prompt, model_name, effort=effort, add_dirs=add_dirs,
+                           session_id=session_id, resume=resume),
+            repo_path, on_line, timeout_seconds,
+        )
+        if (resume and session_id and stream.turns == 0 and (exit_code not in (0, None) or stream.is_error)
+                and session_missing("\n".join(stream.raw) + "\n" + stream.result)):
+            # The saved conversation is gone (CLI data wiped, other machine...): start a new one once.
+            session_id = new_session_id()
+            await log("↻ The earlier Claude conversation could not be loaded; starting a fresh one with the full context")
+            if on_session_reset:
+                await on_session_reset(session_id)
+            stream = ClaudeStream(repo_path)
+            exit_code = await _run_cli(
+                _build_command("claude", fresh_prompt or prompt, model_name, effort=effort, add_dirs=add_dirs,
+                               session_id=session_id, resume=False),
+                repo_path, on_line, timeout_seconds,
+            )
         output = stream.final_text()
         is_error = stream.is_error
         if stream.is_error and exit_code == 0:
@@ -663,4 +816,5 @@ async def run_ai_task(
         "failed": failed,
         "needs_input": reported == "NEEDS_INPUT",
         "provider": provider,
+        "session_id": session_id if provider == "claude" else "",
     }

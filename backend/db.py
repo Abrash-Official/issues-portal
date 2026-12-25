@@ -210,6 +210,9 @@ def init_db() -> None:
         _ensure_column(conn, "job_queue", "ai_effort", "TEXT DEFAULT ''")
         _ensure_column(conn, "job_queue", "attachments_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "job_queue", "bypass_guardrail", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "repos", "allowed_paths", "TEXT DEFAULT ''")
+        _ensure_column(conn, "issues", "claude_session_hash", "TEXT DEFAULT ''")
+        _ensure_column(conn, "job_queue", "fresh_session", "INTEGER NOT NULL DEFAULT 0")
         conn.commit()
     finally:
         conn.close()
@@ -233,7 +236,7 @@ def data_fingerprint() -> str:
             "WHERE status IN ('WAITING', 'ACTIVE', 'PAUSED') ORDER BY id",
             "SELECT id, display_name, clone_status, clone_error, last_commit_sha, enabled, "
             "default_branch, allow_branch_commit, allow_branch_push, allow_auto_pr, "
-            "auto_trigger_assigned, github_username FROM repos ORDER BY id",
+            "auto_trigger_assigned, github_username, allowed_paths FROM repos ORDER BY id",
             "SELECT key, value FROM settings WHERE key IN ('queue_paused', 'github_username', "
             "'default_ai_provider', 'claude_model_name', 'gemini_model_name') ORDER BY key",
             "SELECT id, status, length(logs), activity, finished_at FROM ai_runs ORDER BY id DESC LIMIT 50",
@@ -377,6 +380,7 @@ def update_repo(repo_id: int, fields: dict) -> dict | None:
         "debounce_seconds",
         "skip_labels",
         "ai_provider",
+        "allowed_paths",
         "clone_status",
         "clone_error",
         "last_commit_sha",
@@ -427,6 +431,7 @@ def enqueue_issue(
     ai_effort: str | None = None,
     attachments: list[str] | None = None,
     bypass_guardrail: bool = False,
+    fresh_session: bool = False,
 ) -> int:
     own = conn is None
     if own:
@@ -456,6 +461,7 @@ def enqueue_issue(
                 "user_prompt": user_prompt,
                 "attachments_json": json.dumps(attachments) if attachments is not None else None,
                 "bypass_guardrail": 1 if bypass_guardrail else None,
+                "fresh_session": 1 if fresh_session else None,
             }
             updates = {k: v for k, v in updates.items() if v is not None}
             if updates:
@@ -472,12 +478,12 @@ def enqueue_issue(
             """
             INSERT INTO job_queue (repo_id, issue_row_id, job_type, priority, position, is_manual,
                                    user_prompt, ai_provider, ai_model, ai_effort, attachments_json,
-                                   bypass_guardrail, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'WAITING')
+                                   bypass_guardrail, fresh_session, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'WAITING')
             """,
             (repo_id, issue_row_id, job_type, priority, pos, int(is_manual), user_prompt,
              ai_provider or "", ai_model or "", ai_effort or "", json.dumps(attachments or []),
-             int(bool(bypass_guardrail))),
+             int(bool(bypass_guardrail)), int(bool(fresh_session))),
         )
         conn.execute(
             "UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?",
@@ -1390,5 +1396,18 @@ def get_latest_ai_run(issue_id: int) -> dict | None:
             (issue_id,),
         ).fetchone()
         return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def set_claude_session(issue_row_id: int, session_id: str, session_hash: str) -> None:
+    """The Claude CLI conversation this issue/task continues in ("" = none)."""
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE issues SET claude_session = ?, claude_session_hash = ? WHERE id = ?",
+            (session_id or "", session_hash or "", issue_row_id),
+        )
+        conn.commit()
     finally:
         conn.close()
