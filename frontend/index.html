@@ -165,6 +165,10 @@
           <i data-lucide="moon" class="h-4 w-4 dark:hidden"></i>
           <i data-lucide="sun" class="hidden h-4 w-4 dark:block"></i>
         </button>
+
+        <button id="signOutBtn" onclick="signOut()" title="Sign out" aria-label="Sign out" class="btn-icon text-rose-600 hover:text-rose-700 dark:text-rose-400">
+          <i data-lucide="log-out" class="h-4 w-4"></i>
+        </button>
       </div>
     </div>
   </header>
@@ -722,6 +726,20 @@
     function toggleTheme() {
       const isDark = document.documentElement.classList.toggle('dark');
       localStorage.setItem('ip-theme', isDark ? 'dark' : 'light');
+    }
+
+    // Sign out of the login from guard.js on this device only (other devices stay signed in).
+    async function signOut() {
+      const user = window.AUTH_USER && (window.AUTH_USER.username || (window.AUTH_USER.user && window.AUTH_USER.user.username));
+      if (!confirm(`Sign out${user ? ` of ${user}` : ''} on this device?`)) return;
+      const btn = document.getElementById('signOutBtn');
+      if (btn) btn.disabled = true;
+      try {
+        if (typeof window.centralLogout === 'function') await window.centralLogout();
+      } catch (e) { /* the token is cleared below anyway */ }
+      localStorage.removeItem('central_auth_token');
+      // Reload so nothing from this session stays on screen behind the sign-in box.
+      location.reload();
     }
 
     // Lock page scroll while any overlay is open.
