@@ -267,6 +267,19 @@ def delete_remote_branch(repo_path: str, branch_name: str, token: str, github_ow
         raise RuntimeError(f"Could not delete the branch on GitHub: {_redact(err, token)}")
 
 
+def prune_unreachable(repo_path: str) -> None:
+    """Free the commits of deleted bot branches right away: expire unreachable reflog
+    entries, then drop loose objects nothing points to. Local only (never the remote),
+    much faster than `git gc`. Call it under the repo's git lock."""
+    if not Path(repo_path, ".git").exists():
+        return
+    try:
+        _run_git(repo_path, ["reflog", "expire", "--expire-unreachable=now", "--all"])
+        _run_git(repo_path, ["prune", "--expire=now"])
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def changed_paths(repo_path: str) -> list[str]:
     """Every path the working tree changed, added, deleted or renamed (both sides of
     a rename), untracked files included, relative to the repo root."""

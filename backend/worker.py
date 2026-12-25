@@ -11,6 +11,7 @@ import github_service as gh
 import git_ops
 import ai_runner
 import attachments
+import cleanup
 
 
 class IssueWorker:
@@ -282,6 +283,7 @@ class IssueWorker:
 
             async def _session_reset(new_id: str) -> None:
                 db.set_claude_session(issue["id"], new_id, want_hash)
+                await asyncio.to_thread(self._forget_session, session_id)
 
             await _activity("The AI is reading the issue")
             result = await ai_runner.run_ai_task(
@@ -410,9 +412,18 @@ class IssueWorker:
             why = "the AI rules or allowed paths changed since the last conversation"
         else:
             return sid, True, "", want
+        old = sid
         sid = ai_runner.new_session_id()
         db.set_claude_session(issue["id"], sid, want)
+        self._forget_session(old)
         return sid, False, why, want
+
+    @staticmethod
+    def _forget_session(session_id: str) -> None:
+        """A replaced Claude conversation is never resumed again: delete its files."""
+        if session_id:
+            with contextlib.suppress(Exception):
+                cleanup.delete_claude_session_files(session_id)
 
     async def _reject_out_of_scope(self, job, issue, repo, run_id, branch, result, reported, allowed, outside, log) -> None:
         """The AI edited files outside repo.allowed_paths: throw away all of this run's changes."""

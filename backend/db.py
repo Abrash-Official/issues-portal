@@ -71,6 +71,15 @@ def normalize_ai_provider(value: str | None, allow_empty: bool = True) -> str:
 
 
 def init_db() -> None:
+    if not Path(DB_PATH).exists():
+        # Lets compact_db() hand freed pages back to the disk. SQLite only accepts this
+        # on a brand-new file, before WAL mode (get_conn) is switched on.
+        raw = sqlite3.connect(DB_PATH)
+        try:
+            raw.execute("PRAGMA auto_vacuum = INCREMENTAL;")
+            raw.execute("VACUUM;")
+        finally:
+            raw.close()
     conn = get_conn()
     try:
         conn.executescript(
@@ -1165,6 +1174,19 @@ def delete_task(issue_row_id: int) -> None:
         conn.execute("DELETE FROM ai_runs WHERE issue_row_id = ?", (issue_row_id,))
         conn.execute("DELETE FROM issues WHERE id = ? AND issue_number < 0", (issue_row_id,))
         conn.commit()
+    finally:
+        conn.close()
+
+
+def compact_db() -> None:
+    """After a big delete: return freed pages to the disk (auto_vacuum=INCREMENTAL
+    databases only) and fold the WAL file back into the database so it doesn't grow."""
+    conn = get_conn()
+    try:
+        conn.execute("PRAGMA incremental_vacuum;").fetchall()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchall()
+    except sqlite3.Error:
+        pass
     finally:
         conn.close()
 

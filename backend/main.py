@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 import ai_runner
 import attachments
+import cleanup
 import git_ops
 import claude_auth
 import gemini_auth
@@ -755,18 +756,17 @@ async def _delete_task(issue_row_id: int) -> None:
                 git_ops.discard_branch, repo["local_path"], repo["default_branch"],
                 git_ops.issue_branch_name(issue["issue_number"]),
             )
+        with contextlib.suppress(Exception):
+            # The deleted branch's commits are now unreachable: free them right away.
+            await asyncio.to_thread(git_ops.prune_unreachable, repo["local_path"])
+    # Disk cleanup is best effort: it never stops the delete.
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(cleanup.delete_claude_session_files, issue.get("claude_session") or "")
     db.delete_task(issue_row_id)
-    _remove_attachments(issue_row_id)
-
-
-def _remove_attachments(issue_row_id: int) -> None:
-    """Delete attachments/issue-<id> (images given to the AI for this task), if any."""
-    root = attachments.ATTACH_DIR.resolve()
-    folder = (root / f"issue-{int(issue_row_id)}").resolve()
-    if folder.parent != root or not folder.is_dir():
-        return
-    with contextlib.suppress(OSError):
-        shutil.rmtree(folder)
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(cleanup.delete_attachment_dir, attachments.ATTACH_DIR, issue_row_id)
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(db.compact_db)
 
 
 async def _push(issue_row_id: int) -> dict:
