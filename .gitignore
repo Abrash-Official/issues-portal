@@ -12,3 +12,4 @@ backend/attachments/
 backend/cache/
 frontend/.netlify/
 node_modules/
+backend/ai_cli.pid

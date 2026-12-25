@@ -769,7 +769,8 @@ def list_issues(repo_id: int, include_closed: bool = False) -> list[dict]:
         params: list = [repo_id]
         if not include_closed:
             sql += " AND i.gh_state = 'open'"
-        sql += " ORDER BY i.issue_number DESC"
+        # AI tasks (negative numbers) first, newest first, then GitHub issues newest first.
+        sql += " ORDER BY (i.issue_number < 0) DESC, ABS(i.issue_number) DESC"
         rows = conn.execute(sql, params).fetchall()
         out = []
         for r in rows:
@@ -1203,32 +1204,99 @@ def skip_queue_job(job_id: int, issue_id: int, issue_status: str) -> None:
         conn.close()
 
 
-def recover_interrupted_jobs() -> int:
-    """After a restart (e.g. an auto-deploy) nothing is really running any more.
+def _status_after_lost_run(conn, issue_id: int, fallback: str) -> str:
+    """Status for an issue whose run was lost: back to the earlier result if there is one."""
+    waiting = conn.execute(
+        "SELECT 1 FROM job_queue WHERE issue_row_id = ? AND status = 'WAITING'", (issue_id,)
+    ).fetchone()
+    if waiting:
+        return "QUEUED"
+    for r in conn.execute(
+        "SELECT status FROM ai_runs WHERE issue_row_id = ? AND status NOT IN ('RUNNING') ORDER BY id DESC LIMIT 10",
+        (issue_id,),
+    ).fetchall():
+        if r["status"] in ("READY_FOR_REVIEW", "NEEDS_INPUT"):
+            return r["status"]
+        if r["status"] in ("REJECTED", "CONTINUED"):
+            break
+    return fallback
 
-    ACTIVE jobs go back to the front of the queue and their runs are marked
-    INTERRUPTED; otherwise the worker would wait forever on a job that is gone.
+
+def recover_interrupted_jobs(busy_issue_id: int | None = None, restarted: bool = True) -> int:
+    """Make the database match what is really running.
+
+    Called at startup (nothing runs after a restart, e.g. an auto-deploy) and before
+    every worker tick while the worker is idle (busy_issue_id=None). It fixes:
+      - ACTIVE jobs nobody is running -> back to the front of the queue;
+      - RUNNING AI runs nobody is running -> INTERRUPTED;
+      - issues stuck on RUNNING with no active job -> their real status.
+    Without this a lost job blocks the queue forever and can't be stopped.
     """
+    reason = ("Interrupted: the server restarted. The job was put back in the queue."
+              if restarted else "Interrupted: the AI process was lost. The job was put back in the queue.")
     conn = get_conn()
     try:
-        rows = conn.execute("SELECT id, issue_row_id FROM job_queue WHERE status = 'ACTIVE'").fetchall()
+        rows = conn.execute(
+            "SELECT id, issue_row_id FROM job_queue WHERE status = 'ACTIVE' AND issue_row_id IS NOT ?",
+            (busy_issue_id,),
+        ).fetchall()
+        runs = conn.execute(
+            "SELECT id FROM ai_runs WHERE status = 'RUNNING' AND issue_row_id IS NOT ?", (busy_issue_id,)
+        ).fetchall()
+        stuck = conn.execute(
+            "SELECT i.id FROM issues i WHERE i.workflow_status = 'RUNNING' AND i.id IS NOT ? "
+            "AND NOT EXISTS (SELECT 1 FROM job_queue q WHERE q.issue_row_id = i.id AND q.status = 'ACTIVE')",
+            (busy_issue_id,),
+        ).fetchall()
+        if not (rows or runs or stuck):
+            return 0
+        now = utc_now()
         for r in rows:
+            conn.execute("UPDATE job_queue SET status = 'WAITING', priority = 1, position = 0 WHERE id = ?", (r["id"],))
+            conn.execute("UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?", (now, r["issue_row_id"]))
+        for r in runs:
             conn.execute(
-                "UPDATE job_queue SET status = 'WAITING', priority = 1, position = 0 WHERE id = ?",
-                (r["id"],),
+                "UPDATE ai_runs SET status = 'INTERRUPTED', finished_at = ?, activity = NULL, "
+                "logs = COALESCE(logs, '') || ? || char(10) WHERE id = ?",
+                (now, reason, r["id"]),
             )
+        for r in stuck:
             conn.execute(
-                "UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?",
-                (utc_now(), r["issue_row_id"]),
+                "UPDATE issues SET workflow_status = ?, updated_at = ? WHERE id = ?",
+                (_status_after_lost_run(conn, r["id"], "NEEDS_INPUT"), now, r["id"]),
             )
-        conn.execute(
-            "UPDATE ai_runs SET status = 'INTERRUPTED', finished_at = ?, "
-            "logs = logs || 'Interrupted: the server restarted. The job was put back in the queue.' || char(10) "
-            "WHERE status = 'RUNNING'",
-            (utc_now(),),
-        )
         conn.commit()
-        return len(rows)
+        return len(rows) + len(runs) + len(stuck)
+    finally:
+        conn.close()
+
+
+def force_stop_issue(issue_id: int) -> bool:
+    """Stop an issue that the worker isn't actually running (e.g. left over from a
+    restart): drop its queued/active jobs and end its RUNNING runs. Returns True if
+    anything was changed."""
+    conn = get_conn()
+    try:
+        now = utc_now()
+        jobs = conn.execute(
+            "UPDATE job_queue SET status = 'CANCELLED' WHERE issue_row_id = ? AND status IN ('ACTIVE', 'WAITING')",
+            (issue_id,),
+        ).rowcount
+        runs = conn.execute(
+            "UPDATE ai_runs SET status = 'CANCELLED', finished_at = ?, activity = NULL, "
+            "logs = COALESCE(logs, '') || '■ Stopped by you (the run was no longer active on the server).' || char(10) "
+            "WHERE issue_row_id = ? AND status = 'RUNNING'",
+            (now, issue_id),
+        ).rowcount
+        row = conn.execute("SELECT workflow_status FROM issues WHERE id = ?", (issue_id,)).fetchone()
+        stuck = bool(row and row["workflow_status"] in ("RUNNING", "QUEUED"))
+        if stuck or jobs or runs:
+            conn.execute(
+                "UPDATE issues SET workflow_status = ?, updated_at = ? WHERE id = ?",
+                (_status_after_lost_run(conn, issue_id, "CANCELLED"), now, issue_id),
+            )
+        conn.commit()
+        return bool(jobs or runs or stuck)
     finally:
         conn.close()
 

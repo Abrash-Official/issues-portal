@@ -292,6 +292,8 @@ cd /srv/issue-bot/backend
 tmux new -d -s issue-bot 'uvicorn main:app --host 0.0.0.0 --port 8085'
 ```
 
+**Restarts never leave a stuck job.** `update.sh` stops the server with Ctrl-C first (a clean shutdown stops the AI CLI) and makes sure no old server is left. On startup the server kills an AI CLI left running by a killed server (`backend/ai_cli.pid`), and before every queue check the worker repairs anything still marked active that isn't really running: the job goes back to the front of the queue, its run is marked *Interrupted*. **Stop** also works on such a leftover run and just clears it.
+
 **Auto-deploy:** `.github/workflows/deploy-backend.yml` runs on pushes to `main` that touch `backend/**` or `update.sh`. It connects over SSH and runs `update.sh`, which pulls the latest code and restarts uvicorn only if files under `backend/` changed.
 
 Required GitHub Actions secrets:

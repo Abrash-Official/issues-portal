@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
+from pathlib import Path
 from typing import Callable, Awaitable
 
 from claude_auth import auth_status as claude_auth_status, resolve_binary
@@ -359,6 +361,39 @@ class ClaudeStream:
         return self.result or (self.texts[-1] if self.texts else "")
 
 
+# The running AI CLI's pid, so a restarted server can stop one the old server left behind.
+CLI_PID_FILE = Path(__file__).resolve().parent / "ai_cli.pid"
+
+
+def _kill_proc_tree(pid: int) -> None:
+    import signal
+    try:
+        if os.name == "posix":
+            os.killpg(pid, signal.SIGKILL)  # the CLI runs in its own process group
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def kill_orphaned_cli() -> int:
+    """At startup nothing of ours is running yet: stop an AI CLI that is still editing
+    files for a server that was killed. Returns its pid, or 0."""
+    try:
+        pid = int(CLI_PID_FILE.read_text().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+    CLI_PID_FILE.unlink(missing_ok=True)
+    if pid <= 0 or pid == os.getpid():
+        return 0
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return 0
+    _kill_proc_tree(pid)
+    return pid
+
+
 async def _run_cli(cmd, repo_path, on_line, timeout_seconds):
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -367,7 +402,10 @@ async def _run_cli(cmd, repo_path, on_line, timeout_seconds):
         stderr=asyncio.subprocess.STDOUT,
         stdin=asyncio.subprocess.DEVNULL,
         limit=32 * 1024 * 1024,  # stream-json lines carry whole file contents
+        start_new_session=(os.name == "posix"),
     )
+    with contextlib.suppress(OSError):
+        CLI_PID_FILE.write_text(str(proc.pid))
 
     async def _read_stream():
         assert proc.stdout is not None
@@ -381,13 +419,17 @@ async def _run_cli(cmd, repo_path, on_line, timeout_seconds):
         await asyncio.wait_for(_read_stream(), timeout=timeout_seconds)
         await asyncio.wait_for(proc.wait(), timeout=30)
     except asyncio.TimeoutError:
-        proc.kill()
+        _kill_proc_tree(proc.pid)
         await proc.wait()
         raise RuntimeError(f"AI execution timed out after {timeout_seconds}s")
     except asyncio.CancelledError:
-        # Server shutting down: don't leave the CLI editing files in the background.
-        proc.kill()
+        # Stopped, or server shutting down: don't leave the CLI editing files in the background.
+        _kill_proc_tree(proc.pid)
         raise
+    finally:
+        with contextlib.suppress(OSError):
+            if CLI_PID_FILE.read_text().strip() == str(proc.pid):
+                CLI_PID_FILE.unlink()
     return proc.returncode
 
 

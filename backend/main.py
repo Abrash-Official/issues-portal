@@ -746,9 +746,13 @@ async def api_issue_action(issue_row_id: int, action: str, body: QueueIssueBody 
         raise HTTPException(status_code=400, detail="Unsupported action")
     extra = {}
     if action == "stop":
-        if not (_worker and _worker.stop_issue(issue_row_id)):
+        if _worker and _worker.stop_issue(issue_row_id):
+            await asyncio.sleep(0.5)  # let the worker record the stop
+        elif db.force_stop_issue(issue_row_id):
+            # Left over from a restart: nothing is running it, so just clear it.
+            extra = {"notes": ["the run was no longer active on the server; it has been cleared"]}
+        else:
             raise HTTPException(status_code=409, detail="The AI is not working on this issue right now.")
-        await asyncio.sleep(0.5)  # let the worker record the stop
         updated = db.get_issue(issue_row_id)
     elif action == "reject":
         extra = await _reject(issue_row_id, body or QueueIssueBody())

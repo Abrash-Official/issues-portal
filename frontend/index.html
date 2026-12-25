@@ -257,6 +257,7 @@
             <button onclick="setFilterTab('queued')" data-tab="queued" class="filter-tab">Queued / Active</button>
             <button onclick="setFilterTab('paused')" data-tab="paused" class="filter-tab">Paused / Cancelled</button>
             <button onclick="setFilterTab('pr')" data-tab="pr" class="filter-tab">Has PR</button>
+            <button onclick="setFilterTab('tasks')" data-tab="tasks" class="filter-tab">AI Tasks</button>
           </div>
         </div>
 
@@ -270,6 +271,16 @@
           </select>
         </div>
       </div>
+
+      <!-- Ask the AI for anything that isn't an issue -->
+      <button onclick="openTaskModal()" class="card mb-4 flex w-full items-center gap-3 border-dashed px-4 py-3 text-left transition hover:border-indigo-400 hover:bg-indigo-50/50 dark:hover:bg-indigo-500/10">
+        <span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-indigo-100 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300"><i data-lucide="wand-sparkles" class="h-4 w-4"></i></span>
+        <span class="min-w-0 flex-1">
+          <span class="block text-sm font-semibold">Ask the AI to do something (no issue needed)</span>
+          <span class="block truncate text-xs muted">Write a prompt, drop screenshots, pick the model. It shows up below as a Task you can review, reject, retry or ask for more changes.</span>
+        </span>
+        <span class="btn-primary btn-sm shrink-0"><i data-lucide="plus" class="h-3.5 w-3.5"></i><span class="hidden sm:inline">New AI task</span></span>
+      </button>
 
       <!-- Issues List -->
       <div class="card overflow-hidden">
@@ -993,6 +1004,7 @@
         if (filterTab === 'queued' && !['QUEUED', 'RUNNING', 'PENDING_DEBOUNCE'].includes(iss.workflow_status)) return false;
         if (filterTab === 'paused' && !['PAUSED', 'CANCELLED'].includes(iss.workflow_status)) return false;
         if (filterTab === 'pr' && !activePrs(iss).length) return false;
+        if (filterTab === 'tasks' && !isTask(iss)) return false;
         if (labelSel && !(iss.labels || []).some(l => l.name === labelSel)) return false;
         if (q) {
           const hay = `${issueRef(iss)} ${iss.title} ${(iss.assignees || []).map(a => a.login).join(' ')}`.toLowerCase();

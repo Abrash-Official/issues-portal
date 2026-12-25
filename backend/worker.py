@@ -43,9 +43,12 @@ class IssueWorker:
 
     def start(self) -> None:
         if self._task is None or self._task.done():
+            killed = ai_runner.kill_orphaned_cli()
+            if killed:
+                print(f"[worker] stopped an AI CLI left running by the previous server (pid {killed})")
             recovered = db.recover_interrupted_jobs()
             if recovered:
-                print(f"[worker] re-queued {recovered} job(s) interrupted by a restart")
+                print(f"[worker] fixed {recovered} job(s)/run(s) interrupted by a restart")
             self._running = True
             self._task = asyncio.create_task(self._loop())
 
@@ -90,6 +93,10 @@ class IssueWorker:
         return None
 
     async def _tick(self) -> None:
+        # The worker is idle here (a tick waits for its job), so anything still marked
+        # ACTIVE/RUNNING is left over and would block the queue: fix it first.
+        if db.recover_interrupted_jobs(restarted=False):
+            print("[worker] repaired a lost job")
         queue_state = db.list_queue()
         if queue_state.get("paused") or queue_state.get("active"):
             return
