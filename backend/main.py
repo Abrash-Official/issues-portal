@@ -747,6 +747,8 @@ async def _delete_task(issue_row_id: int) -> None:
     if issue["workflow_status"] == "RUNNING":
         raise HTTPException(status_code=409, detail="Stop the AI first.")
     repo = db.get_repo(issue["repo_id"], include_secret=True)
+    # Only the server's copy of ai/task-N is deleted. The branch on GitHub is left alone
+    # on purpose, so a PR opened from it is never closed by tidying up the portal.
     async with _git_lock(repo["id"]):
         with contextlib.suppress(Exception):
             await asyncio.to_thread(
@@ -754,6 +756,17 @@ async def _delete_task(issue_row_id: int) -> None:
                 git_ops.issue_branch_name(issue["issue_number"]),
             )
     db.delete_task(issue_row_id)
+    _remove_attachments(issue_row_id)
+
+
+def _remove_attachments(issue_row_id: int) -> None:
+    """Delete attachments/issue-<id> (images given to the AI for this task), if any."""
+    root = attachments.ATTACH_DIR.resolve()
+    folder = (root / f"issue-{int(issue_row_id)}").resolve()
+    if folder.parent != root or not folder.is_dir():
+        return
+    with contextlib.suppress(OSError):
+        shutil.rmtree(folder)
 
 
 async def _push(issue_row_id: int) -> dict:

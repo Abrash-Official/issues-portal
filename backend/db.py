@@ -213,6 +213,12 @@ def init_db() -> None:
         _ensure_column(conn, "repos", "allowed_paths", "TEXT DEFAULT ''")
         _ensure_column(conn, "issues", "claude_session_hash", "TEXT DEFAULT ''")
         _ensure_column(conn, "job_queue", "fresh_session", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "repos", "last_task_number", "INTEGER NOT NULL DEFAULT 0")
+        # Never below the highest task that exists, so numbers keep counting up from there.
+        conn.execute(
+            "UPDATE repos SET last_task_number = MAX(last_task_number, COALESCE("
+            "(SELECT MAX(-issue_number) FROM issues WHERE repo_id = repos.id AND issue_number < 0), 0))"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -1123,13 +1129,23 @@ def reject_ai_run(run_id: int, issue_row_id: int) -> None:
 
 def create_task(repo_id: int, title: str, prompt: str) -> int:
     """A job you typed in yourself (no GitHub issue). Stored as an issue row with a
-    negative number: task 1 is -1, task 2 is -2, ..."""
+    negative number: task 1 is -1, task 2 is -2, ... Numbers come from a per-repo
+    counter, so a deleted task's number (and its ai/task-N branch) is never reused."""
     conn = get_conn()
     try:
+        conn.execute("BEGIN IMMEDIATE")  # two tasks created at once can't get the same number
         row = conn.execute(
-            "SELECT MIN(issue_number) AS n FROM issues WHERE repo_id = ? AND issue_number < 0", (repo_id,)
+            "SELECT r.last_task_number AS last, "
+            "COALESCE((SELECT MAX(-issue_number) FROM issues WHERE repo_id = r.id AND issue_number < 0), 0) AS top "
+            "FROM repos r WHERE r.id = ?",
+            (repo_id,),
         ).fetchone()
-        number = min(row["n"] or 0, 0) - 1
+        if not row:
+            conn.rollback()
+            raise ValueError(f"Repo {repo_id} not found")
+        next_num = max(int(row["last"] or 0), int(row["top"] or 0)) + 1
+        conn.execute("UPDATE repos SET last_task_number = ? WHERE id = ?", (next_num, repo_id))
+        number = -next_num
         cur = conn.execute(
             "INSERT INTO issues (repo_id, issue_number, title, url, body_text, gh_state, author_login, "
             "gh_created_at, gh_updated_at, workflow_status, updated_at) "
