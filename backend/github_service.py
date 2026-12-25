@@ -267,9 +267,40 @@ async def clone_or_fetch_repo(
         _ensure_local_exclude(local_path)
 
 
+# Record / field separators for `git log`: commit bodies can contain anything except
+# these control characters, so multi-line bodies never leak into the file list.
+_REC, _FIELD, _FILES = "\x1e", "\x1f", "\x1d"
+INITIAL_COMMIT_LIMIT = 1000
+
+
+def parse_git_log(out: str) -> list[dict]:
+    """Parse `git log --pretty=format:%x1e%H%x1f%s%x1f%b%x1d --name-only` output."""
+    commits = []
+    for record in out.split(_REC):
+        if not record.strip():
+            continue
+        header, _, files_part = record.partition(_FILES)
+        fields = header.split(_FIELD)
+        sha = fields[0].strip() if fields else ""
+        if not sha:
+            continue
+        subject = fields[1].strip() if len(fields) > 1 else ""
+        body = fields[2].strip() if len(fields) > 2 else ""
+        files = [ln.strip() for ln in files_part.splitlines() if ln.strip()]
+        commits.append({
+            "sha": sha[:12],
+            "subject": subject,
+            "body": body[:2000],
+            "files": ", ".join(files[:40]),
+        })
+    return commits
+
+
 async def extract_new_commits(
     local_path: Path, default_branch: str, last_sha: str | None
 ) -> tuple[str | None, list[dict]]:
+    """Commits to index: every commit since last_sha, or the newest 1000 on the
+    first sync (or if last_sha is no longer in the history, e.g. after a force push)."""
     ref = f"origin/{default_branch}"
     code, head_out, _ = await _run_git(["rev-parse", ref], cwd=local_path)
     if code != 0:
@@ -278,40 +309,93 @@ async def extract_new_commits(
     if not latest_sha or latest_sha == last_sha:
         return latest_sha, []
 
-    log_range = f"{last_sha}..{ref}" if last_sha else ref
-    cmd = [
-        "log",
-        log_range,
-        "-n",
-        "200",
-        "--pretty=format:===COMMIT===%n%H%x1f%s%x1f%b",
-        "--name-only",
-    ]
+    fmt = f"--pretty=format:%x1e%H%x1f%s%x1f%b%x1d"
+    if last_sha:
+        known, _, _ = await _run_git(["merge-base", "--is-ancestor", last_sha, ref], cwd=local_path)
+        if known != 0:
+            last_sha = None
+    cmd = ["log", f"{last_sha}..{ref}", fmt, "--name-only"] if last_sha else \
+          ["log", ref, "-n", str(INITIAL_COMMIT_LIMIT), fmt, "--name-only"]
     code, out, _ = await _run_git(cmd, cwd=local_path)
     if code != 0 or not out.strip():
         return latest_sha, []
+    return latest_sha, parse_git_log(out)
 
-    commits = []
-    for chunk in out.split("===COMMIT==="):
-        chunk = chunk.strip()
-        if not chunk:
+
+MERGED_PRS_QUERY = """
+query($owner: String!, $name: String!, $count: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: MERGED, first: $count, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number title body url mergedAt
+        files(first: 40) { nodes { path } }
+        closingIssuesReferences(first: 10) { nodes { number } }
+      }
+    }
+  }
+}
+"""
+
+
+async def fetch_merged_prs(owner: str, repo: str, token: str, count: int = 100) -> list[dict] | None:
+    """The most recently merged pull requests with their changed files and the issues
+    they close. None if GitHub could not be asked."""
+    try:
+        async with httpx.AsyncClient(timeout=40) as client:
+            resp = await client.post(
+                f"{GITHUB_API}/graphql",
+                headers=_headers(token),
+                json={"query": MERGED_PRS_QUERY, "variables": {"owner": owner, "name": repo, "count": count}},
+            )
+    except httpx.HTTPError:
+        return None
+    if resp.status_code != 200:
+        return None
+    payload = resp.json()
+    if payload.get("errors"):
+        return None
+    nodes = ((((payload.get("data") or {}).get("repository") or {}).get("pullRequests") or {}).get("nodes")) or []
+    prs = []
+    for n in nodes:
+        if not n:
             continue
-        lines = chunk.splitlines()
-        header = lines[0].split("\x1f")
-        sha = header[0] if len(header) > 0 else ""
-        subject = header[1] if len(header) > 1 else ""
-        body_first = header[2] if len(header) > 2 else ""
-        extra_lines = lines[1:]
-        files = [ln.strip() for ln in extra_lines if ln.strip() and "/" in ln or "." in ln]
-        commits.append(
-            {
-                "sha": sha[:12],
-                "subject": subject,
-                "body": body_first[:400],
-                "files": ", ".join(files[:20]),
-            }
-        )
-    return latest_sha, commits
+        closes = [int(x["number"]) for x in ((n.get("closingIssuesReferences") or {}).get("nodes") or []) if x]
+        prs.append({
+            "number": int(n["number"]),
+            "title": n.get("title") or "",
+            "body": n.get("body") or "",
+            "url": n.get("url") or "",
+            "merged_at": n.get("mergedAt") or "",
+            "files": [f["path"] for f in ((n.get("files") or {}).get("nodes") or []) if f],
+            "closes": closes,
+        })
+    return prs
+
+
+async def fetch_closed_issues(owner: str, repo: str, token: str, count: int = 100) -> list[dict] | None:
+    """The most recently closed issues (pull requests filtered out)."""
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            resp = await client.get(
+                f"{GITHUB_API}/repos/{owner}/{repo}/issues",
+                headers=_headers(token),
+                params={"state": "closed", "sort": "updated", "direction": "desc", "per_page": count},
+            )
+    except httpx.HTTPError:
+        return None
+    if resp.status_code != 200:
+        return None
+    return [
+        {
+            "number": int(i["number"]),
+            "title": i.get("title") or "",
+            "body": i.get("body") or "",
+            "state_reason": i.get("state_reason") or "",
+            "closed_at": i.get("closed_at") or "",
+        }
+        for i in resp.json()
+        if "pull_request" not in i
+    ]
 
 
 async def fetch_user_repos(token: str) -> list[dict]:

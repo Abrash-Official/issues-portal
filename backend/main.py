@@ -92,8 +92,9 @@ async def sync_issues(repo_id: int) -> dict:
         return await _sync_issues_unlocked(repo, token)
 
 
-async def sync_single_repo(repo_id: int) -> dict:
-    """Full sync: git fetch, commit indexing, issues and linked PRs."""
+async def sync_single_repo(repo_id: int, force_history: bool = False) -> dict:
+    """Full sync: git fetch, commit indexing, issues and linked PRs, plus (every
+    HISTORY_SYNC_SECONDS, or when forced) merged PRs and closed issues."""
     async with _lock(repo_id):
         repo, token = _repo_and_token(repo_id)
         local_path = Path(repo["local_path"])
@@ -103,6 +104,12 @@ async def sync_single_repo(repo_id: int) -> dict:
             git_lock = _git_lock(repo_id)
             # If the AI worker is using the clone, skip git this time (issues still
             # sync) rather than making the caller wait for the whole AI run.
+            last_sha = repo.get("last_commit_sha")
+            if db.get_setting(f"history_index_v2_{repo_id}", "") != "1":
+                # Commits indexed by the old parser had bodies mixed into the file
+                # list and only the newest 200: index them again once.
+                db.reset_commit_index(repo_id)
+                last_sha = None
             if not git_lock.locked():
                 async with git_lock:
                     await gh.clone_or_fetch_repo(
@@ -113,11 +120,13 @@ async def sync_single_repo(repo_id: int) -> dict:
                         token,
                     )
                     latest_sha, new_commits = await gh.extract_new_commits(
-                        local_path, repo["default_branch"], repo.get("last_commit_sha")
+                        local_path, repo["default_branch"], last_sha
                     )
                 indexed = db.index_commits_fts(repo_id, new_commits)
                 repo_update["last_commit_sha"] = latest_sha
+                db.set_setting(f"history_index_v2_{repo_id}", "1")
             stats = await _sync_issues_unlocked(repo, token)
+            stats.update(await _index_github_history(repo, token, force=force_history))
             db.update_repo(repo_id, repo_update)
             _last_full_sync[repo_id] = time.monotonic()
             stats["commits_indexed"] = indexed
@@ -125,6 +134,28 @@ async def sync_single_repo(repo_id: int) -> dict:
         except Exception as exc:
             db.update_repo(repo_id, {"clone_status": "ERROR", "clone_error": str(exc)[:400]})
             raise
+
+
+# Merged PRs and closed issues change slowly: index them at most this often per
+# repo during full syncs (and on every manual "Sync GitHub").
+HISTORY_SYNC_SECONDS = 900
+_last_history_sync: dict[int, float] = {}
+
+
+async def _index_github_history(repo: dict, token: str, force: bool = False) -> dict:
+    """Index recently merged PRs and recently closed issues for already-fixed detection."""
+    repo_id = repo["id"]
+    if not token or (not force and time.monotonic() - _last_history_sync.get(repo_id, -1e9) < HISTORY_SYNC_SECONDS):
+        return {}
+    prs = await gh.fetch_merged_prs(repo["github_owner"], repo["github_repo"], token)
+    closed = await gh.fetch_closed_issues(repo["github_owner"], repo["github_repo"], token)
+    out = {
+        "prs_indexed": db.index_merged_prs(repo_id, prs or []),
+        "closed_issues_indexed": db.index_closed_issues(repo_id, closed or []),
+    }
+    if prs is not None and closed is not None:
+        _last_history_sync[repo_id] = time.monotonic()
+    return out
 
 
 _background_tasks: set[asyncio.Task] = set()
@@ -247,6 +278,8 @@ class QueueIssueBody(BaseModel):
     # Only for "reject":
     retry: bool = False             # queue a new attempt with the instructions/images above
     delete_remote: bool = True      # also delete the bot's branch on GitHub if it was pushed
+    # Only for "override" on a NEEDS_HUMAN issue (the server sets it there anyway):
+    bypass_guardrail: bool = False  # skip the pre-AI guardrail; long text is shortened instead
 
 
 class AiConfigBody(BaseModel):
@@ -517,7 +550,7 @@ async def api_update_repo(repo_id: int, body: UpdateRepoBody):
 @app.post("/api/repos/{repo_id}/sync")
 async def api_sync_repo(repo_id: int):
     try:
-        stats = await sync_single_repo(repo_id)
+        stats = await sync_single_repo(repo_id, force_history=True)
         return {"ok": True, "stats": stats, "repo": db.get_repo(repo_id)}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -607,6 +640,7 @@ def _queue_options(issue_row_id: int, body: QueueIssueBody | None) -> dict:
         "ai_effort": effort,
         "user_prompt": (body.instructions or "").strip()[:8000] or None,
         "attachments": saved,
+        "bypass_guardrail": bool(body.bypass_guardrail),
     }
 
 
@@ -672,6 +706,21 @@ def _follow_up(issue_row_id: int, body: QueueIssueBody | None) -> None:
     if not opts.get("user_prompt") and not opts.get("attachments"):
         raise HTTPException(status_code=400, detail="Write what the AI should change (or attach an image).")
     db.set_issue_workflow(issue_row_id, "queue", job_type="FOLLOW_UP", priority=1, **opts)
+
+
+def _override(issue_row_id: int, body: QueueIssueBody | None) -> None:
+    """Run the AI again on an ALREADY_FIXED / OUT_OF_SCOPE / NEEDS_HUMAN verdict.
+    Overriding NEEDS_HUMAN skips the guardrail (long text is shortened instead)."""
+    issue = db.get_issue(issue_row_id)
+    if not issue:
+        raise HTTPException(status_code=404, detail="Issue not found")
+    if issue["workflow_status"] not in db.TRIAGE_STATUSES:
+        raise HTTPException(status_code=409, detail="Only Already fixed / Out of scope / Needs human issues can be overridden.")
+    _blocked_by_pr(issue_row_id)
+    opts = _queue_options(issue_row_id, body or QueueIssueBody())
+    if issue["workflow_status"] == "NEEDS_HUMAN":
+        opts["bypass_guardrail"] = True
+    db.set_issue_workflow(issue_row_id, "queue", job_type="RETRY_WITH_FEEDBACK", priority=1, **opts)
 
 
 async def _delete_task(issue_row_id: int) -> None:
@@ -742,7 +791,8 @@ async def api_create_task(repo_id: int, body: NewTaskBody):
 async def api_issue_action(issue_row_id: int, action: str, body: QueueIssueBody | None = None):
     """queue | pause | cancel (remove from queue) | resume | stop (end a running AI)
     | reject (throw away the AI's result, optionally retry) | push (push its branch)."""
-    if action not in ("queue", "pause", "cancel", "resume", "stop", "reject", "push", "followup", "delete"):
+    if action not in ("queue", "pause", "cancel", "resume", "stop", "reject", "push", "followup", "delete",
+                      "override", "dismiss"):
         raise HTTPException(status_code=400, detail="Unsupported action")
     extra = {}
     if action == "stop":
@@ -763,6 +813,14 @@ async def api_issue_action(issue_row_id: int, action: str, body: QueueIssueBody 
     elif action == "followup":
         _follow_up(issue_row_id, body)
         updated = db.get_issue(issue_row_id)
+    elif action == "override":
+        _override(issue_row_id, body)
+        updated = db.get_issue(issue_row_id)
+    elif action == "dismiss":
+        current = db.get_issue(issue_row_id)
+        if current and current["workflow_status"] not in db.TRIAGE_STATUSES:
+            raise HTTPException(status_code=409, detail="Nothing to dismiss.")
+        updated = db.dismiss_triaged_issue(issue_row_id)
     elif action == "delete":
         await _delete_task(issue_row_id)
         return {"issue": None, "deleted": True, "queue": db.list_queue()}

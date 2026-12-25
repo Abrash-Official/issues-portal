@@ -22,7 +22,11 @@ PROTECTED_STATUSES = {
     "ALREADY_FIXED",
     "OUT_OF_SCOPE",
     "PR_LINKED",
+    "NEEDS_HUMAN",
 }
+
+# Outcomes where the AI made no change and a person should decide what happens next.
+TRIAGE_STATUSES = {"ALREADY_FIXED", "OUT_OF_SCOPE", "NEEDS_HUMAN"}
 
 # Statuses where the AI has not started work yet. If a pull request already
 # exists for the issue (opened by a human or anyone else), these are stopped.
@@ -205,6 +209,7 @@ def init_db() -> None:
         _ensure_column(conn, "job_queue", "ai_model", "TEXT DEFAULT ''")
         _ensure_column(conn, "job_queue", "ai_effort", "TEXT DEFAULT ''")
         _ensure_column(conn, "job_queue", "attachments_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "job_queue", "bypass_guardrail", "INTEGER NOT NULL DEFAULT 0")
         conn.commit()
     finally:
         conn.close()
@@ -421,6 +426,7 @@ def enqueue_issue(
     ai_model: str | None = None,
     ai_effort: str | None = None,
     attachments: list[str] | None = None,
+    bypass_guardrail: bool = False,
 ) -> int:
     own = conn is None
     if own:
@@ -449,6 +455,7 @@ def enqueue_issue(
                 "ai_provider": ai_provider, "ai_model": ai_model, "ai_effort": ai_effort,
                 "user_prompt": user_prompt,
                 "attachments_json": json.dumps(attachments) if attachments is not None else None,
+                "bypass_guardrail": 1 if bypass_guardrail else None,
             }
             updates = {k: v for k, v in updates.items() if v is not None}
             if updates:
@@ -464,11 +471,13 @@ def enqueue_issue(
         cur = conn.execute(
             """
             INSERT INTO job_queue (repo_id, issue_row_id, job_type, priority, position, is_manual,
-                                   user_prompt, ai_provider, ai_model, ai_effort, attachments_json, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'WAITING')
+                                   user_prompt, ai_provider, ai_model, ai_effort, attachments_json,
+                                   bypass_guardrail, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'WAITING')
             """,
             (repo_id, issue_row_id, job_type, priority, pos, int(is_manual), user_prompt,
-             ai_provider or "", ai_model or "", ai_effort or "", json.dumps(attachments or [])),
+             ai_provider or "", ai_model or "", ai_effort or "", json.dumps(attachments or []),
+             int(bool(bypass_guardrail))),
         )
         conn.execute(
             "UPDATE issues SET workflow_status = 'QUEUED', updated_at = ? WHERE id = ?",
@@ -480,6 +489,31 @@ def enqueue_issue(
     finally:
         if own:
             conn.close()
+
+
+def _has_triage_verdict(conn: sqlite3.Connection, issue_row_id: int) -> bool:
+    """True if the latest AI run ended ALREADY_FIXED / OUT_OF_SCOPE / NEEDS_HUMAN. A
+    dismissed issue goes back to OPEN but must not be auto-queued again (it would just
+    spend tokens on the same verdict); queueing it by hand still works."""
+    row = conn.execute(
+        "SELECT status FROM ai_runs WHERE issue_row_id = ? ORDER BY id DESC LIMIT 1", (issue_row_id,)
+    ).fetchone()
+    return bool(row and row["status"] in TRIAGE_STATUSES)
+
+
+def dismiss_triaged_issue(issue_row_id: int) -> dict | None:
+    """Dismiss an ALREADY_FIXED / OUT_OF_SCOPE / NEEDS_HUMAN verdict: back to OPEN."""
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE issues SET workflow_status = 'OPEN', first_assigned_at = NULL, updated_at = ? "
+            "WHERE id = ? AND workflow_status IN ('ALREADY_FIXED', 'OUT_OF_SCOPE', 'NEEDS_HUMAN')",
+            (utc_now(), issue_row_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return get_issue(issue_row_id)
 
 
 def _stop_not_started(conn: sqlite3.Connection, row_id: int, now_str: str) -> None:
@@ -652,7 +686,7 @@ def sync_repo_issues(
                     )
                     wf = "OPEN"
 
-                if wf == "OPEN" and eligible_for_auto:
+                if wf == "OPEN" and eligible_for_auto and not _has_triage_verdict(conn, row_id):
                     if debounce_sec <= 0:
                         enqueue_issue(repo_id, row_id, priority=2, is_manual=False, conn=conn)
                         stats["queued"] += 1
@@ -731,27 +765,63 @@ def sync_repo_issues(
         conn.close()
 
 
-def index_commits_fts(repo_id: int, commits: list[dict]) -> int:
-    if not commits:
+def index_history(repo_id: int, rows: list[dict]) -> int:
+    """Add rows ({ref_type, ref_id, title, body, files}) to the BM25 history index.
+    A row that is already there (same repo, ref_type, ref_id) is replaced, so
+    re-syncing never creates duplicates."""
+    if not rows:
         return 0
     conn = get_conn()
     try:
-        conn.executemany(
-            "INSERT INTO history_fts (repo_id, ref_type, ref_id, title, body, files_changed) "
-            "VALUES (?, 'COMMIT', ?, ?, ?, ?)",
-            [
-                (
-                    repo_id,
-                    c["sha"],
-                    c["subject"],
-                    c["body"],
-                    c["files"],
-                )
-                for c in commits
-            ],
-        )
+        for r in rows:
+            conn.execute(
+                "DELETE FROM history_fts WHERE repo_id = ? AND ref_type = ? AND ref_id = ?",
+                (repo_id, r["ref_type"], r["ref_id"]),
+            )
+            conn.execute(
+                "INSERT INTO history_fts (repo_id, ref_type, ref_id, title, body, files_changed) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (repo_id, r["ref_type"], r["ref_id"], r.get("title") or "",
+                 (r.get("body") or "")[:2000], r.get("files") or ""),
+            )
         conn.commit()
-        return len(commits)
+        return len(rows)
+    finally:
+        conn.close()
+
+
+def index_commits_fts(repo_id: int, commits: list[dict]) -> int:
+    return index_history(repo_id, [
+        {"ref_type": "COMMIT", "ref_id": c["sha"], "title": c["subject"], "body": c["body"], "files": c["files"]}
+        for c in commits
+    ])
+
+
+def index_merged_prs(repo_id: int, prs: list[dict]) -> int:
+    rows = []
+    for p in prs:
+        closes = " ".join(f"Closes #{n}" for n in p.get("closes") or [])
+        body = (f"{closes}\n" if closes else "") + (p.get("body") or "")
+        rows.append({"ref_type": "PR", "ref_id": f"#{p['number']}", "title": p.get("title") or "",
+                     "body": body, "files": ", ".join((p.get("files") or [])[:40])})
+    return index_history(repo_id, rows)
+
+
+def index_closed_issues(repo_id: int, issues: list[dict]) -> int:
+    rows = []
+    for i in issues:
+        reason = {"completed": "Closed as completed.", "not_planned": "Closed as not planned."}.get(i.get("state_reason") or "", "Closed.")
+        rows.append({"ref_type": "CLOSED_ISSUE", "ref_id": f"#{i['number']}", "title": i.get("title") or "",
+                     "body": f"{reason}\n{i.get('body') or ''}", "files": ""})
+    return index_history(repo_id, rows)
+
+
+def reset_commit_index(repo_id: int) -> None:
+    """Drop indexed commits so they are indexed again (used once after the parser fix)."""
+    conn = get_conn()
+    try:
+        conn.execute("DELETE FROM history_fts WHERE repo_id = ? AND ref_type = 'COMMIT'", (repo_id,))
+        conn.commit()
     finally:
         conn.close()
 
@@ -1097,34 +1167,45 @@ def set_ai_run_status(run_id: int, status: str) -> None:
         conn.close()
 
 
-def search_history(repo_id: int, issue_number: int, title: str, limit: int = 6) -> list[dict]:
-    """Commits on the default branch that mention this issue (#123), then commits
-    whose message or files look related to the title."""
+def search_history(repo_id: int, issue_number: int, title: str, limit: int = 8) -> list[dict]:
+    """History that may already fix this issue: first anything that mentions #N
+    (commits, merged PRs, closed issues), then BM25 matches on the title's keywords.
+    Returns dicts with ref_type, ref_id, title, body, files_changed, mentions_issue."""
     conn = get_conn()
     try:
-        found: dict[str, dict] = {}
-        rows = [] if issue_number < 0 else conn.execute(
-            "SELECT ref_id, title, body, files_changed FROM history_fts "
-            "WHERE repo_id = ? AND history_fts MATCH ? LIMIT ?",
-            (repo_id, f'"#{issue_number}" OR "{issue_number}"', limit),
-        ).fetchall()
-        for r in rows:
-            text = f"{r['title']} {r['body']}"
-            if re.search(rf"#{issue_number}\b", text):
-                found[r["ref_id"]] = {**dict(r), "mentions_issue": True}
+        found: dict[tuple, dict] = {}
+        cols = "ref_type, ref_id, title, body, files_changed"
+        if issue_number > 0:
+            rows = conn.execute(
+                f"SELECT {cols} FROM history_fts WHERE repo_id = ? AND history_fts MATCH ? "
+                "ORDER BY rank LIMIT 50",
+                (repo_id, f'"{issue_number}"'),
+            ).fetchall()
+            pattern = re.compile(rf"#{issue_number}\b")
+            for r in rows:
+                if r["ref_type"] == "CLOSED_ISSUE" and r["ref_id"] == f"#{issue_number}":
+                    continue  # the issue itself (closed before, reopened now)
+                if pattern.search(f"{r['title']} {r['body']}"):
+                    found[(r["ref_type"], r["ref_id"])] = {**dict(r), "mentions_issue": True}
+        mentions = list(found.values())[:limit]
+        found = {(m["ref_type"], m["ref_id"]): m for m in mentions}
         words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", title or "") if w.lower() not in _STOP_WORDS][:8]
-        if words:
+        if words and len(found) < limit:
             query = " OR ".join(f'"{w}"' for w in words)
             try:
                 rows = conn.execute(
-                    "SELECT ref_id, title, body, files_changed FROM history_fts "
-                    "WHERE repo_id = ? AND history_fts MATCH ? ORDER BY rank LIMIT ?",
-                    (repo_id, query, limit),
+                    f"SELECT {cols} FROM history_fts WHERE repo_id = ? AND history_fts MATCH ? "
+                    "ORDER BY rank LIMIT ?",
+                    (repo_id, query, limit * 2),
                 ).fetchall()
             except sqlite3.OperationalError:
                 rows = []
             for r in rows:
-                found.setdefault(r["ref_id"], {**dict(r), "mentions_issue": False})
+                if len(found) >= limit:
+                    break
+                if issue_number > 0 and r["ref_type"] == "CLOSED_ISSUE" and r["ref_id"] == f"#{issue_number}":
+                    continue
+                found.setdefault((r["ref_type"], r["ref_id"]), {**dict(r), "mentions_issue": False})
         return list(found.values())[:limit]
     finally:
         conn.close()

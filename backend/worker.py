@@ -213,6 +213,33 @@ class IssueWorker:
             await _log(f"[{datetime.now(timezone.utc).isoformat()}] Starting issue #{issue['issue_number']} with {provider}" + (f" ({options})" if options else ""))
 
             token = db.get_repo_token(repo)
+
+            await _activity("Collecting the issue, images and history")
+            comments, context, folders = await self._gather_context(job, issue, repo, token, _log)
+            prompt = ai_runner.build_prompt(issue, comments, ai_rules, context)
+
+            # Pre-AI guardrail: no git work and no tokens for issues a person should check first.
+            # Follow-ups are driven by the reviewer, and "Run AI anyway" sets bypass_guardrail.
+            if not job.get("bypass_guardrail") and job.get("job_type") != "FOLLOW_UP":
+                reason = ai_runner.screen_for_human_review(
+                    issue, comments, context.get("instructions") or "", len(prompt),
+                    has_images=bool(context.get("issue_images") or context.get("note_images")),
+                    auto_triggered=not job.get("is_manual"),
+                )
+                if reason:
+                    await _log("⚑ Flagged for human review before the AI started (no AI run, 0 tokens):\n" + reason)
+                    db.finish_ai_run(run_id=run_id, status="NEEDS_HUMAN", branch_name="", diff_text="",
+                                     summary_text="STATUS: NEEDS_HUMAN\n" + reason)
+                    db.finish_queue_job(job["id"], issue["id"], "NEEDS_HUMAN")
+                    return
+            raw_len = len(issue.get("body_text") or "") + sum(len(c.get("body") or "") for c in comments)
+            if len(prompt) > ai_runner.MAX_PROMPT_CHARS or raw_len > ai_runner.MAX_RAW_ISSUE_CHARS:
+                small_issue, small_comments = ai_runner.fit_for_cli(issue, comments)
+                prompt = ai_runner.build_prompt(small_issue, small_comments, ai_rules, context)
+                await _log(f"Long issue: description/comments were shortened so the prompt fits ({len(prompt):,} characters).")
+            if len(prompt.encode("utf-8")) > ai_runner.MAX_PROMPT_BYTES:
+                raise RuntimeError(f"The prompt is still {len(prompt.encode('utf-8')):,} bytes after shortening; too large to pass to the AI CLI.")
+
             await _activity("Preparing a clean branch")
             # git_ops uses blocking subprocess calls: run them in a thread so the API
             # and live sync keep responding while git works.
@@ -236,9 +263,7 @@ class IssueWorker:
                 base = await asyncio.to_thread(git_ops.short_sha, repo["local_path"], f"origin/{repo['default_branch']}")
                 await _log(f"Fresh branch {branch} from the latest {repo['default_branch']} ({base}); nothing from earlier attempts")
 
-            await _activity("Collecting the issue, images and history")
-            comments, context, folders = await self._gather_context(job, issue, repo, token, _log)
-            prompt = ai_runner.build_prompt(issue, comments, ai_rules, context)
+            await _activity("The AI is reading the issue")
             result = await ai_runner.run_ai_task(
                 provider=provider,
                 repo_path=repo["local_path"],
@@ -252,6 +277,30 @@ class IssueWorker:
 
             if result["exit_code"] not in (0, None):
                 await _log(f"AI CLI exited with code {result['exit_code']}")
+            reported = result.get("reported_status")
+            if reported is None:
+                reported = ai_runner.parse_reported_status(result.get("output") or "")
+            if result.get("failed"):
+                raise RuntimeError(
+                    f"The AI CLI failed (exit code {result['exit_code']}) without reporting a STATUS. "
+                    "Any half-made edits were thrown away."
+                )
+            if reported in ("ALREADY_FIXED", "OUT_OF_SCOPE"):
+                # No code change by design: never commit, drop any accidental edits.
+                await _activity("No code change needed here")
+                await _log(f"AI reported {reported}: nothing is committed; any edits it made were thrown away.")
+                if cont:
+                    await asyncio.to_thread(git_ops.reset_worktree, repo["local_path"])
+                else:
+                    await asyncio.to_thread(git_ops.discard_branch, repo["local_path"], repo["default_branch"], branch)
+                db.finish_ai_run(run_id=run_id, status=reported, branch_name="", diff_text="",
+                                 summary_text=result["output"][-6000:])
+                if cont:  # a follow-up: the earlier result stays the result
+                    self._restore_previous(job, issue, reported)
+                else:
+                    db.finish_queue_job(job["id"], issue["id"], reported)
+                await self._back_to_default(repo, _log)
+                return
 
             await _activity("Saving the changes")
             git_result = await asyncio.to_thread(
@@ -282,7 +331,7 @@ class IssueWorker:
                 diff = await asyncio.to_thread(git_ops.branch_diff, repo["local_path"], repo["default_branch"])
                 committed, has_changes = True, bool(diff)
                 db.set_ai_run_options(run_id, committed=1, pushed=int(bool(cont.get("pushed"))))
-            final_status = "NEEDS_INPUT" if (result["needs_input"] or not has_changes) else "READY_FOR_REVIEW"
+            final_status = "NEEDS_INPUT" if (reported == "NEEDS_INPUT" or result.get("needs_input") or not has_changes) else "READY_FOR_REVIEW"
             db.finish_ai_run(
                 run_id=run_id,
                 status=final_status,
@@ -309,7 +358,8 @@ class IssueWorker:
         except Exception as exc:
             await _log(f"ERROR: {exc}")
             db.finish_ai_run(run_id=run_id, status="FAILED", branch_name="", diff_text="", summary_text=str(exc))
-            if self._continue_from:
+            if branch:
+                # A crashed run must never turn into a result: drop its partial edits.
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(git_ops.reset_worktree, repo["local_path"])
             self._restore_previous(job, issue, "NEEDS_INPUT")

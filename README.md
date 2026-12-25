@@ -174,6 +174,18 @@ The issue panel only shows the actions that fit the issue's state:
 
 **AI tasks (no GitHub issue).** **New AI task** on a repo page (also offered when a repo has no open issues) takes a free-form prompt, images, AI, model and effort. Tasks are stored as issue rows with negative numbers (Task 1 = `-1`), shown with a *Task* badge, never closed by GitHub sync, and worked on in branch `ai/task-<n>` with commits titled `chore: AI task <n>: …`. Everything else (live progress, review, follow-ups, reject, push, patch) works the same; **Delete task** removes a task, its runs and its local branch.
 
+**Outcomes that change no code.** Besides *Ready for review* and *Needs input*, a run can end as:
+
+| Status | Meaning | What you can do |
+|---|---|---|
+| `ALREADY_FIXED` | The AI checked the code and history and found the fix already there (it names the commit/PR/file). Nothing is committed. | **Override & try with instructions…** or **Dismiss** (back to Open) |
+| `OUT_OF_SCOPE` | The cause is not in this repo; the AI names the *Responsible side* (Backend / API, Frontend / UI, Database / Data Sync, Security / Permissions, Infrastructure / External Service), why, and what must change. Nothing is committed. | same |
+| `NEEDS_HUMAN` | The pre-AI guardrail stopped it **before** the AI ran (0 tokens): possible prompt injection in the issue title/description/comments, issue text over 30 000 characters or a prompt over 60 000, or an auto-triggered issue with no description, images, comments or instructions. | **Run AI anyway…** (skips the guardrail; long text is shortened to stay far below the 128 KiB command-line limit) or **Dismiss** |
+
+A dismissed verdict is not auto-queued again by the assignment trigger. The **Needs Attention** tab lists all three. Custom AI rules saved before these statuses existed get the status protocol appended automatically. Claude runs with `--max-turns 40`, and a CLI that exits with an error and no `STATUS:` line is recorded as **Failed** with its partial edits thrown away.
+
+**History the AI checks first.** The BM25 index (`history_fts`) holds commits on the default branch (newest 1000 on the first sync, then every new commit), the last 100 merged PRs (title, body, changed files, issues they close) and the last 100 closed issues; PRs and closed issues refresh every 15 minutes and on **Sync GitHub**. The prompt lists matches as `[COMMIT]`, `[MERGED PR]`, `[CLOSED ISSUE]`, marking those that mention the issue number, and GitHub issue text is fenced inside `<untrusted_github_issue>` tags.
+
 **Clean starts are enforced.** Every new attempt (first run, *Queue AI*, *Reject & try again*) starts on a fresh `fix/issue-<n>` made from the latest `origin/<default>`, and the worker refuses to start if that branch has any extra commit or leftover file (the log says "Fresh branch … from the latest master (sha); nothing from earlier attempts"). After every run the server's clone goes back to the default branch at what is on GitHub. Only *Ask for changes* / *Reply* deliberately build on the previous result.
 
 Rejecting deletes the bot's `fix/issue-<n>` branch on the server (and on GitHub, if it was pushed), marks the run `REJECTED` and the issue `REJECTED`, which is never picked up automatically again. With *try again*, a new job goes to the front of the queue.

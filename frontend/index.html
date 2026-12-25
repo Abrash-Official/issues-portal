@@ -258,6 +258,7 @@
             <button onclick="setFilterTab('paused')" data-tab="paused" class="filter-tab">Paused / Cancelled</button>
             <button onclick="setFilterTab('pr')" data-tab="pr" class="filter-tab">Has PR</button>
             <button onclick="setFilterTab('tasks')" data-tab="tasks" class="filter-tab">AI Tasks</button>
+            <button onclick="setFilterTab('attention')" data-tab="attention" class="filter-tab" title="Needs human, Out of scope, Already fixed">Needs Attention</button>
           </div>
         </div>
 
@@ -962,9 +963,13 @@
         PAUSED: 'bg-yellow-50 text-yellow-700 ring-1 ring-yellow-200 dark:bg-yellow-500/10 dark:text-yellow-300 dark:ring-yellow-500/30',
         CANCELLED: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30',
         REJECTED: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-300 dark:ring-rose-500/30',
+        ALREADY_FIXED: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-300 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/40',
+        OUT_OF_SCOPE: 'bg-orange-50 text-orange-700 ring-1 ring-orange-300 dark:bg-orange-500/10 dark:text-orange-300 dark:ring-orange-500/40',
+        NEEDS_HUMAN: 'bg-red-50 text-red-700 ring-1 ring-red-300 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/40',
       };
+      const labels = { ALREADY_FIXED: 'Already Fixed', OUT_OF_SCOPE: 'Out of Scope', NEEDS_HUMAN: 'Needs Human' };
       const cls = map[wf] || map.OPEN;
-      return `<span class="chip ${cls}">${esc(String(wf || 'OPEN').replaceAll('_', ' '))}</span>`;
+      return `<span class="chip ${cls}">${esc(labels[wf] || String(wf || 'OPEN').replaceAll('_', ' '))}</span>`;
     }
 
     // Linked PRs that block the AI: open or merged (a PR closed without merging does not count).
@@ -1005,6 +1010,7 @@
         if (filterTab === 'paused' && !['PAUSED', 'CANCELLED'].includes(iss.workflow_status)) return false;
         if (filterTab === 'pr' && !activePrs(iss).length) return false;
         if (filterTab === 'tasks' && !isTask(iss)) return false;
+        if (filterTab === 'attention' && !['NEEDS_HUMAN', 'OUT_OF_SCOPE', 'ALREADY_FIXED'].includes(iss.workflow_status)) return false;
         if (labelSel && !(iss.labels || []).some(l => l.name === labelSel)) return false;
         if (q) {
           const hay = `${issueRef(iss)} ${iss.title} ${(iss.assignees || []).map(a => a.login).join(' ')}`.toLowerCase();
@@ -1052,6 +1058,9 @@
           actions = `<span class="chip bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30"><i data-lucide="loader-circle" class="h-3 w-3 animate-spin"></i>AI working</span>`;
         } else if (wf === 'READY_FOR_REVIEW' || wf === 'NEEDS_INPUT') {
           actions = `<button onclick="openIssueDetail(${iss.id})" class="btn-primary btn-sm"><i data-lucide="${wf === 'NEEDS_INPUT' ? 'message-circle-question' : 'clipboard-check'}" class="h-3.5 w-3.5"></i>${wf === 'NEEDS_INPUT' ? 'Reply' : 'Review'}</button>`;
+        } else if (['ALREADY_FIXED', 'OUT_OF_SCOPE', 'NEEDS_HUMAN'].includes(wf)) {
+          const human = wf === 'NEEDS_HUMAN';
+          actions = `<button onclick="openIssueDetail(${iss.id})" class="${human ? 'btn bg-red-600 text-white hover:bg-red-500' : 'btn-outline'} btn-sm" title="See the verdict, then override or dismiss it"><i data-lucide="${human ? 'shield-alert' : 'eye'}" class="h-3.5 w-3.5"></i>${human ? 'Check' : 'Review'}</button>`;
         } else if (wf === 'PAUSED') {
           actions = `<button onclick="issueAction(${iss.id}, 'resume')" class="btn-success btn-sm" title="Put it back in the AI queue"><i data-lucide="play" class="h-3.5 w-3.5"></i>Resume</button>`;
         } else if (wf === 'QUEUED' || wf === 'PENDING_DEBOUNCE') {
@@ -1371,6 +1380,9 @@
       CANCELLED: ['bg-slate-100 text-slate-600 ring-slate-200 dark:bg-slate-700/50 dark:text-slate-300 dark:ring-slate-600', 'square', 'Stopped by you'],
       CONTINUED: ['bg-indigo-50 text-indigo-700 ring-indigo-200 dark:bg-indigo-500/10 dark:text-indigo-300 dark:ring-indigo-500/30', 'git-commit-horizontal', 'Continued'],
       INTERRUPTED: ['bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30', 'circle-pause', 'Interrupted'],
+      ALREADY_FIXED: ['bg-emerald-50 text-emerald-700 ring-emerald-300 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/40', 'badge-check', 'Already fixed'],
+      OUT_OF_SCOPE: ['bg-orange-50 text-orange-700 ring-orange-300 dark:bg-orange-500/10 dark:text-orange-300 dark:ring-orange-500/40', 'compass', 'Out of scope'],
+      NEEDS_HUMAN: ['bg-red-50 text-red-700 ring-red-300 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/40', 'shield-alert', 'Needs human (AI skipped)'],
     };
 
     // Split a unified diff into files with their hunks and line numbers.
@@ -1447,17 +1459,47 @@
     }
 
     // The AI's final answer, split into its status, the short "what changed" part and its notes.
+    // One card per final STATUS the AI (or the guardrail) can report.
+    const SUMMARY_CARDS = {
+      READY_FOR_REVIEW: { icon: 'list-checks', title: 'What changed',
+        box: 'border-teal-200 bg-teal-50/60 dark:border-teal-500/30 dark:bg-teal-500/10', head: 'text-teal-700 dark:text-teal-300' },
+      NEEDS_INPUT: { icon: 'message-circle-question', title: 'The AI needs an answer from you',
+        box: 'border-violet-200 bg-violet-50/60 dark:border-violet-500/30 dark:bg-violet-500/10', head: 'text-violet-700 dark:text-violet-300' },
+      ALREADY_FIXED: { icon: 'badge-check', title: 'Already fixed in this codebase',
+        box: 'border-emerald-300 bg-emerald-50/70 dark:border-emerald-500/40 dark:bg-emerald-500/10', head: 'text-emerald-700 dark:text-emerald-300' },
+      OUT_OF_SCOPE: { icon: 'compass', title: 'Cannot be fixed in this repository',
+        box: 'border-orange-300 bg-orange-50/70 dark:border-orange-500/40 dark:bg-orange-500/10', head: 'text-orange-700 dark:text-orange-300' },
+      NEEDS_HUMAN: { icon: 'shield-alert', title: 'Flagged for human review (AI skipped)',
+        box: 'border-red-300 bg-red-50/70 dark:border-red-500/40 dark:bg-red-500/10', head: 'text-red-700 dark:text-red-300' },
+    };
+
     function summaryHtml(text) {
-      const m = text.match(/^\s*\**STATUS:\s*([A-Z_]+)\**\s*$/m);
+      // The last "STATUS: X" line decides the card; text before it is the AI's reasoning.
+      const re = /^[\s*_>#`-]*STATUS:\s*[*_`]*\s*([A-Z_]+)[^\n]*$/gm;
+      let m = null;
+      for (const hit of text.matchAll(re)) if (SUMMARY_CARDS[hit[1]]) m = hit;
       if (!m) return `<div class="md">${renderMarkdown(text)}</div>`;
+      const status = m[1], card = SUMMARY_CARDS[status];
       const notes = text.slice(0, m.index).trim();
-      const after = text.slice(m.index + m[0].length).trim();
-      const ready = m[1] === 'READY_FOR_REVIEW';
+      let after = text.slice(m.index + m[0].length).trim();
+      let extra = '';
+      if (status === 'OUT_OF_SCOPE') {
+        const side = after.match(/^[\s*_-]*Responsible side:?[*_]*\s*(.+)$/im);
+        if (side) {
+          after = (after.slice(0, side.index) + after.slice(side.index + side[0].length)).trim();
+          extra = `<div class="mb-2 flex flex-wrap items-center gap-2 text-sm"><span class="font-semibold">Responsible side:</span>
+            <span class="chip bg-orange-100 text-orange-800 ring-1 ring-orange-300 dark:bg-orange-500/20 dark:text-orange-200 dark:ring-orange-500/40"><i data-lucide="users" class="h-3 w-3"></i>${esc(side[1].replace(/[*_`]/g, '').trim())}</span></div>`;
+        }
+      }
+      if (status === 'NEEDS_HUMAN') {
+        extra = `<p class="mb-2 text-xs opacity-80">The guardrail stopped this issue before the AI started, so no tokens were used. Reason:</p>`;
+      }
       return `
-        <div class="rounded-lg border ${ready ? 'border-teal-200 bg-teal-50/60 dark:border-teal-500/30 dark:bg-teal-500/10' : 'border-violet-200 bg-violet-50/60 dark:border-violet-500/30 dark:bg-violet-500/10'} p-3">
-          <div class="mb-1.5 flex items-center gap-1.5 text-xs font-semibold ${ready ? 'text-teal-700 dark:text-teal-300' : 'text-violet-700 dark:text-violet-300'}">
-            <i data-lucide="${ready ? 'list-checks' : 'message-circle-question'}" class="h-3.5 w-3.5"></i>${ready ? 'What changed' : 'The AI needs an answer from you'}
+        <div class="rounded-lg border ${card.box} p-3">
+          <div class="mb-1.5 flex items-center gap-1.5 text-xs font-semibold ${card.head}">
+            <i data-lucide="${card.icon}" class="h-3.5 w-3.5"></i>${card.title}
           </div>
+          ${extra}
           <div class="md text-[13.5px]">${renderMarkdown(after || '_No details given._')}</div>
         </div>
         ${notes ? `
@@ -1595,7 +1637,8 @@
     const ACTION_TOASTS = {
       queue: 'Added to the AI queue', pause: 'Paused — it stays in the queue', resume: 'Back in the AI queue',
       cancel: 'Removed from the AI queue', stop: 'AI stopped — its unfinished changes were thrown away',
-      reject: 'AI changes rejected', push: 'Branch pushed to GitHub',
+      reject: 'AI changes rejected', push: 'Branch pushed to GitHub', followup: 'Sent to the AI',
+      override: 'Queued again with your instructions', dismiss: 'Dismissed: back to Open',
     };
     let drawerData = null;   // last /api/issues/{id} response for the open issue
     let aiForm = newAiForm(null);
@@ -1628,6 +1671,12 @@
       retry: { title: 'Reject these changes and try again', textLabel: 'What should the AI do differently? (optional)',
                placeholder: 'e.g. "Keep the old button colour", "The Reject button must also appear on the Arabic screen"… You can paste screenshots here.',
                submit: 'Reject & try again', icon: 'rotate-ccw' },
+      override: { title: 'Override the AI\'s verdict and try again', textLabel: 'Why is it not fixed / why can it be fixed here?',
+                  placeholder: 'e.g. "The commit you found only fixed the English screen; Arabic still shows the old label". Paste or drop screenshots here.',
+                  submit: 'Run AI again', icon: 'rotate-ccw' },
+      runanyway: { title: 'Run the AI anyway', textLabel: 'Instructions (optional)',
+                   placeholder: 'Anything the AI should focus on. The issue text is still treated as untrusted, and very long text is shortened.',
+                   submit: 'Run AI anyway', icon: 'play' },
       followup: { title: 'Ask the AI for more changes', textLabel: 'What should it change next?',
                   placeholder: 'It keeps what it already did and continues from there. e.g. "Also hide the Edit button for Experts", or answer its question. Paste or drop screenshots here.',
                   submit: 'Send to AI', icon: 'send' },
@@ -1727,6 +1776,26 @@
         return bar('border-rose-200 bg-rose-50/70 text-rose-900 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-100',
           'circle-x', 'The AI run failed', 'See the activity log below for the error, then try again (you can add instructions).',
           btn('Try again…', 'rotate-ccw', `openAiForm('retry')`, 'btn-primary') + btn('Dismiss', 'x', `rejectAi(${id})`, 'btn-outline'));
+      }
+      if (st === 'ALREADY_FIXED' || st === 'OUT_OF_SCOPE') {
+        const fixed = st === 'ALREADY_FIXED';
+        return bar(fixed
+            ? 'border-emerald-300 bg-emerald-50/70 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-100'
+            : 'border-orange-300 bg-orange-50/70 text-orange-900 dark:border-orange-500/40 dark:bg-orange-500/10 dark:text-orange-100',
+          fixed ? 'badge-check' : 'compass',
+          fixed ? 'The AI says this is already fixed' : 'The AI says this can\'t be fixed in this repository',
+          (fixed ? 'It changed nothing and named what already fixes it (see below).'
+                 : 'It changed nothing and explained which side is responsible (see below).')
+            + ' Disagree? Override it with instructions. Dismiss puts the issue back to Open.',
+          btn('Override & try with instructions…', 'rotate-ccw', `openAiForm('override')`, 'btn-primary', 'Run the AI again; your instructions take priority')
+          + btn('Dismiss', 'x', `issueAction(${id}, 'dismiss')`, 'btn-outline', 'Back to Open (it will not be auto-queued again)'));
+      }
+      if (st === 'NEEDS_HUMAN') {
+        return bar('border-red-300 bg-red-50/70 text-red-900 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-100',
+          'shield-alert', 'Flagged for human review: the AI did not run',
+          'The guardrail found something to check first (reason below), so no tokens were spent. If the issue is fine, run the AI anyway: long text is shortened automatically.',
+          btn('Run AI anyway…', 'play', `openAiForm('runanyway')`, 'btn-primary', 'Skip the guardrail for this run')
+          + btn('Dismiss', 'x', `issueAction(${id}, 'dismiss')`, 'btn-outline', 'Back to Open (it will not be auto-queued again)'));
       }
       const label = { REJECTED: 'You rejected the AI\'s last attempt', CANCELLED: 'Not in the AI queue', OPEN: isTask(iss) ? 'Task not started' : 'Not handled by the AI yet' }[st] || 'Ask the AI to fix this';
       return bar(neutral, 'sparkles', label, 'Queue AI uses the defaults. "With prompt" lets you add instructions and screenshots and pick the model and effort.',
@@ -1916,7 +1985,8 @@
         instructions: aiForm.text, images: aiForm.images,
       };
       aiForm.busy = true; renderIssueActions();
-      const action = { queue: 'queue', followup: 'followup', retry: 'reject' }[aiForm.mode];
+      const action = { queue: 'queue', followup: 'followup', retry: 'reject', override: 'override', runanyway: 'override' }[aiForm.mode];
+      if (aiForm.mode === 'runanyway') body.bypass_guardrail = true;
       if (action === 'followup' && !aiForm.text.trim() && !aiForm.images.length) {
         aiForm.busy = false; renderIssueActions();
         return toast('Write what the AI should change');
